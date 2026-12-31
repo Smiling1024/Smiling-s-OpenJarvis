@@ -1,0 +1,1713 @@
+"""Multi-module AI Coach integration powered by OpenJarvis (`jarvis ask`)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from db import get_conn, get_today_snapshot
+
+logger = logging.getLogger(__name__)
+
+JARVIS_BIN = shutil.which("jarvis") or str(Path.home() / ".local" / "bin" / "jarvis")
+OPENJARVIS_CONFIG = Path.home() / ".openjarvis" / "config.toml"
+
+
+def get_openjarvis_status() -> dict[str, Any]:
+    """Inspect whether `jarvis` is available and read active engine/model."""
+    installed = Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None
+    engine = "unknown"
+    model = "unknown"
+    if OPENJARVIS_CONFIG.exists():
+        text = OPENJARVIS_CONFIG.read_text(encoding="utf-8", errors="ignore")
+        m_eng = re.search(r'(?ms)^\[engine\].*?^\s*default\s*=\s*"([^"]+)"', text)
+        m_mod = re.search(r'(?ms)^\[intelligence\].*?^\s*default_model\s*=\s*"([^"]+)"', text)
+        if m_eng:
+            engine = m_eng.group(1)
+        if m_mod:
+            model = m_mod.group(1)
+    return {
+        "installed": installed,
+        "binary": JARVIS_BIN,
+        "engine": engine,
+        "model": model,
+    }
+
+
+def _hkt_now_banner() -> str:
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d (%A)")
+    return (
+        f"Current real-world time in Asia/Hong_Kong (HKT): "
+        f"{now.strftime('%Y-%m-%d %H:%M (%A)')}. Tomorrow is {tomorrow}."
+    )
+
+
+def _build_prompt(user_message: str, date_str: str, snapshot: dict[str, Any]) -> str:
+    tasks_brief = [
+        {"id": t["id"], "title": t["title"], "time": t["scheduled_time"], "completed": bool(t["completed"])}
+        for t in snapshot["tasks"]
+    ]
+    habits_brief = [
+        {
+            "id": h["id"],
+            "title": h["title"],
+            "period": h["routine_period"],
+            "completed": bool(h["completed"]),
+            "streak": h["streak"],
+        }
+        for h in snapshot["habits"]
+    ]
+    goals_brief = [
+        {
+            "id": g["id"],
+            "title": g["title"],
+            "timeframe": g["timeframe"],
+            "steps": [{"id": s["id"], "title": s["title"], "completed": bool(s["completed"])} for s in g["steps"]],
+        }
+        for g in snapshot["goals"]
+    ]
+    ci = snapshot["checkin"]
+    summary = snapshot["summary"]
+    settings = snapshot["settings"]
+
+    lapsed_brief = [
+        {"target_name": x["target_name"], "target_type": x["target_type"], "days_lapsed": x["days_lapsed"]}
+        for x in (snapshot.get("lapsed_items") or [])[:5]
+    ]
+    early_brief = (snapshot.get("early_warnings") or [])[:4]
+    lessons_brief = [
+        {"target_name": l["target_name"], "reason": l["reason"], "solution": l["solution"]}
+        for l in (snapshot.get("lapse_lessons") or [])[:6]
+    ]
+
+    context = {
+        "hkt_now": _hkt_now_banner(),
+        "date": date_str,
+        "calories_so_far": summary["calories"],
+        "calorie_goal": settings["calorie_goal"],
+        "water_ml_so_far": summary["water_ml"],
+        "water_goal_ml": settings["water_goal_ml"],
+        "workout_volume_kg_so_far": summary["workout_volume_kg"],
+        "compound_percentile": snapshot.get("compound_percentile"),
+        "lapsed_items_14d": lapsed_brief,
+        "early_dropoff_warnings": early_brief,
+        "past_lapse_lessons": lessons_brief,
+        "checkin": {
+            "mood": ci["mood"],
+            "energy": ci["energy"],
+            "sleep_hours": ci["sleep_hours"],
+            "sleep_quality": ci["sleep_quality"],
+        },
+        "tasks": tasks_brief,
+        "habits": habits_brief,
+        "goals": goals_brief,
+    }
+
+    return f"""You are LifeRebuild AI Coach, a warm, concise, accurate personal life OS assistant.
+{_hkt_now_banner()}
+You understand both English and Traditional Chinese (繁體中文). Always reply in the SAME language as the user's message.
+
+Current dashboard state (JSON):
+{json.dumps(context, ensure_ascii=False)}
+
+User message:
+{user_message}
+
+Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) with this exact schema:
+{{
+  "reply": "Short, warm coaching reply summarizing every module updated or answering the user's question.",
+  "actions": [
+    // Include zero or more actions strictly matching these shapes:
+    // {{"type": "add_nutrition", "name": "Chicken Rice", "meal": "breakfast|lunch|dinner|snack", "calories": 650, "protein_g": 38, "carbs_g": 70, "fat_g": 20}}
+    // {{"type": "add_water", "amount_ml": 500}}
+    // {{"type": "add_workout", "exercise": "Bench Press", "sets": 3, "reps": 10, "weight_kg": 60, "notes": ""}}
+    // {{"type": "add_body_weight", "weight_kg": 72.4}}
+    // {{"type": "add_task", "title": "Gym: Push Day", "date": "{date_str}", "scheduled_time": "18:00", "duration_min": 60, "category": "fitness", "importance": 5, "deadline_date": "YYYY-MM-DD", "progress_pct": 0}}
+    // {{"type": "complete_task", "task_id": 1, "title_match": "partial title", "completed": true}}
+    // {{"type": "toggle_habit", "habit_id": 1, "title_match": "partial title", "completed": true}}
+    // {{"type": "complete_routine", "period": "morning|afternoon|evening", "completed": true}}
+    // {{"type": "update_checkin", "mood": 8, "energy": 8, "sleep_hours": 7.5, "sleep_quality": 8, "journal": "optional reflection text"}}
+    // {{"type": "add_study", "subject": "System Design", "duration_min": 45, "focus_rating": 8, "notes": ""}}
+    // {{"type": "add_practice", "skill_name": "Guitar", "duration_min": 30, "metric_value": 108, "metric_unit": "BPM", "notes": ""}}
+    // {{"type": "add_goal", "title": "Run 5K", "category": "fitness|wellness|learning|career|personal", "timeframe": "weekly|monthly|quarterly", "due_date": "YYYY-MM-DD", "steps": ["Step 1", "Step 2"]}}
+    // {{"type": "add_goal_step", "goal_id": 1, "title": "Next milestone step"}}
+    // {{"type": "complete_goal_step", "step_id": 1, "title_match": "partial step title", "completed": true}}
+  ]
+}}
+
+Rules:
+- Emit one action per item for multi-part messages across ANY combination of modules (e.g., sleep + energy + morning routine + lunch -> update_checkin + complete_routine + add_nutrition).
+- If the user asks to plan their day or week (e.g., "Plan my week around gym and study"), emit multiple `add_task` actions with exact `date` ("YYYY-MM-DD", starting from {date_str}), `scheduled_time` ("HH:MM"), `duration_min`, and `category` so they populate the Schedule calendar directly.
+- For `update_checkin`, only include the fields explicitly mentioned or clearly implied by the user (mood 1-10, energy 1-10, sleep_hours 0-16, sleep_quality 1-10, journal text).
+- Estimate sensible macros/calories when the user mentions food without exact numbers (e.g. 600 kcal lunch -> estimate P/C/F summing to ~600 kcal).
+- Convert units accurately (0.5L / 500cc -> 500 ml, 1 cup -> 250 ml, lbs -> kg rounded to 0.5).
+- If the user says "finished morning routine" / "完成晨間例行", emit `complete_routine` with `period: "morning"`.
+- If `early_dropoff_warnings` is non-empty, naturally reference the user's saved `past_reason` and `past_solution` from `past_lapse_lessons` to help them avoid repeating that drop-off pattern.
+- If `lapsed_items_14d` is non-empty and the user is chatting/checking in (not in Rest Mode), gently check in on why that habit/Gym routine paused and remind them they can save a reflection lesson.
+- If the user only asks a question with nothing to log, return `"actions": []`.
+- Output strict JSON only."""
+
+
+def _extract_json(raw: str) -> dict[str, Any]:
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw.strip())
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
+    if fence_match:
+        text = fence_match.group(1)
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            text = text[start : end + 1]
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Model response JSON is not an object")
+    return parsed
+
+
+def _clamp_int(val: Any, default: int = 0, min_v: int = 0, max_v: int = 50000) -> int:
+    try:
+        n = int(round(float(val)))
+    except (TypeError, ValueError):
+        return default
+    return max(min_v, min(max_v, n))
+
+
+def _clamp_float(val: Any, default: float = 0.0, min_v: float = 0.0, max_v: float = 5000.0) -> float:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return default
+    return round(max(min_v, min(max_v, n)), 1)
+
+
+def apply_actions(date_str: str, actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate and apply AI-parsed multi-module actions into SQLite."""
+    applied: list[dict[str, Any]] = []
+    if not actions:
+        return applied
+
+    with get_conn() as conn:
+        for action in actions[:20]:
+            if not isinstance(action, dict):
+                continue
+            atype = str(action.get("type", "")).strip()
+
+            if atype == "add_nutrition":
+                name = str(action.get("name", "Meal")).strip()[:80] or "Meal"
+                meal = str(action.get("meal", "snack")).strip().lower()
+                if meal not in {"breakfast", "lunch", "dinner", "snack"}:
+                    meal = "snack"
+                calories = _clamp_int(action.get("calories"), 0, 0, 8000)
+                protein_g = _clamp_float(action.get("protein_g"), 0.0, 0.0, 500.0)
+                carbs_g = _clamp_float(action.get("carbs_g"), 0.0, 0.0, 1000.0)
+                fat_g = _clamp_float(action.get("fat_g"), 0.0, 0.0, 500.0)
+                conn.execute(
+                    "INSERT INTO nutrition_logs (date, name, meal, calories, protein_g, carbs_g, fat_g) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (date_str, name, meal, calories, protein_g, carbs_g, fat_g),
+                )
+                applied.append(
+                    {
+                        "type": "nutrition",
+                        "module": "health",
+                        "label": f"+{calories} kcal · {name}",
+                        "detail": f"P {protein_g:g}g / C {carbs_g:g}g / F {fat_g:g}g",
+                    }
+                )
+
+            elif atype == "add_water":
+                amount_ml = _clamp_int(action.get("amount_ml"), 250, 10, 10000)
+                conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (date_str, amount_ml))
+                applied.append({"type": "water", "module": "health", "label": f"+{amount_ml} ml water"})
+
+            elif atype == "add_workout":
+                exercise = str(action.get("exercise", "Exercise")).strip()[:80] or "Exercise"
+                sets = _clamp_int(action.get("sets"), 1, 1, 50)
+                reps = _clamp_int(action.get("reps"), 10, 1, 500)
+                weight_kg = _clamp_float(action.get("weight_kg"), 0.0, 0.0, 1000.0)
+                notes = str(action.get("notes", "")).strip()[:160]
+                conn.execute(
+                    "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
+                    (date_str, exercise, sets, reps, weight_kg, notes),
+                )
+                wlbl = f" @ {weight_kg:g} kg" if weight_kg > 0 else " (bodyweight)"
+                applied.append({"type": "workout", "module": "health", "label": f"{exercise} · {sets}×{reps}{wlbl}"})
+
+            elif atype == "add_body_weight":
+                weight_kg = _clamp_float(action.get("weight_kg"), 0.0, 25.0, 350.0)
+                if weight_kg > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO body_weight_logs (date, weight_kg, updated_at)
+                        VALUES (?, ?, datetime('now'))
+                        ON CONFLICT(date) DO UPDATE SET weight_kg = excluded.weight_kg, updated_at = datetime('now')
+                        """,
+                        (date_str, weight_kg),
+                    )
+                    applied.append({"type": "workout", "module": "health", "label": f"Body Weight: {weight_kg:g} kg"})
+
+            elif atype == "add_task":
+                title = str(action.get("title", "")).strip()[:140]
+                if not title:
+                    continue
+                raw_d = str(action.get("date") or date_str).strip()[:10]
+                task_date = raw_d if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_d) else date_str
+                sched = str(action.get("scheduled_time", "")).strip()[:16]
+                dur = _clamp_int(action.get("duration_min"), 30, 5, 480)
+                imp = _clamp_int(action.get("importance"), 5, 1, 10)
+                raw_dl = str(action.get("deadline_date") or "").strip()[:10]
+                dl = raw_dl if re.match(r"^\d{4}-\d{2}-\d{2}$", raw_dl) else ""
+                prog = _clamp_int(action.get("progress_pct"), 0, 0, 100)
+                category = str(action.get("category", "focus")).strip().lower()
+                if category not in {"focus", "fitness", "nutrition", "wellness", "personal"}:
+                    category = "focus"
+                max_order = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (task_date,)
+                ).fetchone()[0]
+                conn.execute(
+                    """
+                    INSERT INTO tasks (date, title, scheduled_time, duration_min, category, importance, deadline_date, progress_pct, sort_order, completed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (task_date, title, sched, dur, category, imp, dl, prog, max_order + 1),
+                )
+                date_tag = f" {task_date[5:]}" if task_date != date_str else ""
+                applied.append(
+                    {
+                        "type": "task",
+                        "module": "plan",
+                        "label": f"{title}{date_tag}" + (f" ({sched})" if sched else ""),
+                    }
+                )
+
+            elif atype == "add_study":
+                subj = str(action.get("subject", "")).strip()[:100]
+                if not subj:
+                    continue
+                dur = _clamp_int(action.get("duration_min"), 30, 1, 720)
+                focus = _clamp_int(action.get("focus_rating"), 7, 1, 10)
+                notes = str(action.get("notes", "")).strip()[:240]
+                conn.execute(
+                    "INSERT INTO study_logs (date, subject, duration_min, focus_rating, notes) VALUES (?, ?, ?, ?, ?)",
+                    (date_str, subj, dur, focus, notes),
+                )
+                applied.append({"type": "study", "module": "study", "label": f"Study: {subj} ({dur}m, focus {focus}/10)"})
+
+            elif atype == "add_practice":
+                sname = str(action.get("skill_name", "")).strip()[:60]
+                if not sname:
+                    continue
+                dur = _clamp_int(action.get("duration_min"), 30, 1, 720)
+                mval = _clamp_float(action.get("metric_value"), 0.0, 0.0, 100000.0)
+                munit = str(action.get("metric_unit") or "score").strip()[:24] or "score"
+                notes = str(action.get("notes", "")).strip()[:240]
+                srow = conn.execute("SELECT id, name, metric_unit FROM practice_skills WHERE lower(name) = lower(?)", (sname,)).fetchone()
+                if srow is None:
+                    cur = conn.execute("INSERT INTO practice_skills (name, metric_unit) VALUES (?, ?)", (sname, munit))
+                    sid = int(cur.lastrowid)
+                    canon = sname
+                else:
+                    sid = int(srow["id"])
+                    canon = srow["name"]
+                    if not action.get("metric_unit"):
+                        munit = srow["metric_unit"]
+                conn.execute(
+                    "INSERT INTO practice_logs (skill_id, skill_name, date, duration_min, metric_value, metric_unit, notes) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (sid, canon, date_str, dur, mval, munit, notes),
+                )
+                applied.append({"type": "practice", "module": "study", "label": f"Practice {canon}: {mval:g} {munit} ({dur}m)"})
+
+            elif atype == "complete_task":
+                completed = 1 if action.get("completed", True) else 0
+                task_id = action.get("task_id")
+                title_match = str(action.get("title_match", "")).strip()
+                row = None
+                if task_id is not None:
+                    row = conn.execute(
+                        "SELECT id, title FROM tasks WHERE id = ? AND date = ?",
+                        (_clamp_int(task_id, -1, -1, 10_000_000), date_str),
+                    ).fetchone()
+                if row is None and title_match:
+                    row = conn.execute(
+                        "SELECT id, title FROM tasks WHERE date = ? AND lower(title) LIKE lower(?) LIMIT 1",
+                        (date_str, f"%{title_match}%"),
+                    ).fetchone()
+                if row is not None:
+                    conn.execute("UPDATE tasks SET completed = ? WHERE id = ?", (completed, row["id"]))
+                    verb = "Completed" if completed else "Reopened"
+                    applied.append({"type": "task", "module": "today", "label": f"{verb}: {row['title']}"})
+
+            elif atype == "toggle_habit":
+                completed = 1 if action.get("completed", True) else 0
+                habit_id = action.get("habit_id")
+                title_match = str(action.get("title_match", "")).strip()
+                row = None
+                if habit_id is not None:
+                    row = conn.execute(
+                        "SELECT id, title FROM habits WHERE id = ? AND active = 1",
+                        (_clamp_int(habit_id, -1, -1, 10_000_000),),
+                    ).fetchone()
+                if row is None and title_match:
+                    row = conn.execute(
+                        "SELECT id, title FROM habits WHERE active = 1 AND lower(title) LIKE lower(?) LIMIT 1",
+                        (f"%{title_match}%",),
+                    ).fetchone()
+                if row is not None:
+                    if completed:
+                        low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
+                        hmode = "bare_minimum" if (low_row and str(low_row["value"]) == "1") else "full"
+                        conn.execute(
+                            """
+                            INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
+                            ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+                            """,
+                            (row["id"], date_str, hmode),
+                        )
+                    else:
+                        conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (row["id"], date_str))
+                    verb = "Checked" if completed else "Unchecked"
+                    applied.append({"type": "habit", "module": "routines", "label": f"{verb}: {row['title']}"})
+
+            elif atype == "complete_routine":
+                period = str(action.get("period", "morning")).strip().lower()
+                if period not in {"morning", "afternoon", "evening"}:
+                    continue
+                completed = 1 if action.get("completed", True) else 0
+                low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
+                hmode = "bare_minimum" if (low_row and str(low_row["value"]) == "1") else "full"
+                hrows = conn.execute(
+                    "SELECT id FROM habits WHERE active = 1 AND routine_period = ?", (period,)
+                ).fetchall()
+                for hr in hrows:
+                    if completed:
+                        conn.execute(
+                            """
+                            INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
+                            ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+                            """,
+                            (hr["id"], date_str, hmode),
+                        )
+                    else:
+                        conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (hr["id"], date_str))
+                if hrows:
+                    verb = "Completed" if completed else "Reset"
+                    applied.append(
+                        {
+                            "type": "habit",
+                            "module": "routines",
+                            "label": f"{verb} {period.title()} Routine ({len(hrows)} habits)",
+                        }
+                    )
+
+            elif atype == "update_checkin":
+                existing = conn.execute(
+                    "SELECT mood, energy, sleep_hours, sleep_quality, journal FROM checkins WHERE date = ?",
+                    (date_str,),
+                ).fetchone()
+                cur_mood = existing["mood"] if existing else 7
+                cur_energy = existing["energy"] if existing else 7
+                cur_sleep_h = existing["sleep_hours"] if existing else 7.5
+                cur_sleep_q = existing["sleep_quality"] if existing else 7
+                cur_journal = existing["journal"] if existing else ""
+
+                parts: list[str] = []
+                if action.get("mood") is not None:
+                    cur_mood = _clamp_int(action.get("mood"), cur_mood, 1, 10)
+                    parts.append(f"Mood {cur_mood}/10")
+                if action.get("energy") is not None:
+                    cur_energy = _clamp_int(action.get("energy"), cur_energy, 1, 10)
+                    parts.append(f"Energy {cur_energy}/10")
+                if action.get("sleep_hours") is not None:
+                    cur_sleep_h = _clamp_float(action.get("sleep_hours"), cur_sleep_h, 0.0, 16.0)
+                    parts.append(f"Sleep {cur_sleep_h:g}h")
+                if action.get("sleep_quality") is not None:
+                    cur_sleep_q = _clamp_int(action.get("sleep_quality"), cur_sleep_q, 1, 10)
+                    parts.append(f"Quality {cur_sleep_q}/10")
+                if action.get("journal") is not None:
+                    jtext = str(action.get("journal")).strip()[:1000]
+                    if jtext:
+                        cur_journal = jtext
+                        parts.append("Journal updated")
+
+                if parts:
+                    conn.execute(
+                        """
+                        INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                        ON CONFLICT(date) DO UPDATE SET
+                            mood = excluded.mood,
+                            energy = excluded.energy,
+                            sleep_hours = excluded.sleep_hours,
+                            sleep_quality = excluded.sleep_quality,
+                            journal = excluded.journal,
+                            updated_at = datetime('now')
+                        """,
+                        (date_str, cur_mood, cur_energy, cur_sleep_h, cur_sleep_q, cur_journal),
+                    )
+                    applied.append({"type": "wellbeing", "module": "wellbeing", "label": " · ".join(parts)})
+
+            elif atype == "add_goal":
+                title = str(action.get("title", "")).strip()[:120]
+                if not title:
+                    continue
+                cat = str(action.get("category", "personal")).strip().lower()
+                if cat not in {"fitness", "wellness", "learning", "career", "personal"}:
+                    cat = "personal"
+                tf = str(action.get("timeframe", "monthly")).strip().lower()
+                if tf not in {"weekly", "monthly", "quarterly"}:
+                    tf = "monthly"
+                due = str(action.get("due_date", "")).strip()[:10]
+                cur = conn.execute(
+                    "INSERT INTO goals (title, category, timeframe, due_date, notes) VALUES (?, ?, ?, ?, '')",
+                    (title, cat, tf, due),
+                )
+                gid = int(cur.lastrowid)
+                steps = action.get("steps") if isinstance(action.get("steps"), list) else []
+                for idx, st in enumerate(steps[:10], start=1):
+                    st_str = str(st).strip()[:140]
+                    if st_str:
+                        conn.execute(
+                            "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
+                            (gid, st_str, idx),
+                        )
+                applied.append({"type": "goal", "module": "goals", "label": f"Goal added: {title}"})
+
+            elif atype == "add_goal_step":
+                gid = _clamp_int(action.get("goal_id"), -1, -1, 10_000_000)
+                st_title = str(action.get("title", "")).strip()[:140]
+                if st_title and conn.execute("SELECT id FROM goals WHERE id = ? AND archived = 0", (gid,)).fetchone():
+                    max_o = conn.execute(
+                        "SELECT COALESCE(MAX(sort_order), 0) FROM goal_steps WHERE goal_id = ?", (gid,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
+                        (gid, st_title, max_o + 1),
+                    )
+                    applied.append({"type": "goal", "module": "goals", "label": f"Step added: {st_title}"})
+
+            elif atype == "complete_goal_step":
+                completed = 1 if action.get("completed", True) else 0
+                step_id = action.get("step_id")
+                title_match = str(action.get("title_match", "")).strip()
+                row = None
+                if step_id is not None:
+                    row = conn.execute(
+                        "SELECT id, title FROM goal_steps WHERE id = ?",
+                        (_clamp_int(step_id, -1, -1, 10_000_000),),
+                    ).fetchone()
+                if row is None and title_match:
+                    row = conn.execute(
+                        "SELECT id, title FROM goal_steps WHERE lower(title) LIKE lower(?) LIMIT 1",
+                        (f"%{title_match}%",),
+                    ).fetchone()
+                if row is not None:
+                    conn.execute("UPDATE goal_steps SET completed = ? WHERE id = ?", (completed, row["id"]))
+                    verb = "Done" if completed else "Reopened"
+                    applied.append({"type": "goal", "module": "goals", "label": f"Goal step {verb}: {row['title']}"})
+
+    return applied
+
+
+def _run_openrouter_http(prompt: str, timeout: int = 25) -> str:
+    api_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    if not api_key:
+        raise RuntimeError("Neither `jarvis` CLI nor `OPENROUTER_API_KEY` environment variable is configured")
+    import httpx
+
+    pref = (os.environ.get("OPENROUTER_MODEL") or "google/gemma-4-26b-a4b-it:free").strip()
+    models = [pref, "openrouter/free", "z-ai/glm-5.3:free"]
+    last_err = ""
+    for model in dict.fromkeys(models):
+        try:
+            resp = httpx.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                },
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+                if text:
+                    return text
+            last_err = f"OpenRouter HTTP {resp.status_code}: {resp.text[:160]}"
+        except Exception as exc:
+            last_err = str(exc)
+    raise RuntimeError(last_err or "OpenRouter request failed")
+
+
+def _run_jarvis(prompt: str, timeout: int = 25) -> str:
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
+    env["NO_COLOR"] = "1"
+
+    if not Path(JARVIS_BIN).exists() and shutil.which("jarvis") is None:
+        return _run_openrouter_http(prompt, timeout=timeout)
+
+    attempts = [None, "openrouter/openrouter/free", "openrouter/z-ai/glm-5.3:free"]
+    last_err = ""
+    for fallback_model in attempts:
+        cmd = [
+            JARVIS_BIN,
+            "--quiet",
+            "ask",
+            "-a", "",
+            "--no-stream",
+            "--no-context",
+            "--persona", "none",
+            "-t", "0.2",
+        ]
+        if fallback_model:
+            cmd.extend(["-m", fallback_model])
+        cmd.append(prompt)
+
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        except FileNotFoundError:
+            return _run_openrouter_http(prompt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            last_err = f"Timed out after {timeout}s"
+            logger.warning("jarvis ask timed out (%ss, model=%s), retrying fallback", timeout, fallback_model or "default")
+            continue
+
+        stdout = (proc.stdout or "").strip()
+        stderr = (proc.stderr or "").strip()
+        if proc.returncode == 0 and stdout:
+            return stdout
+        last_err = stderr or stdout or f"jarvis ask exited with code {proc.returncode}"
+        logger.warning("jarvis ask failed rc=%s model=%s err=%s", proc.returncode, fallback_model or "default", last_err[:200])
+
+    if (os.environ.get("OPENROUTER_API_KEY") or "").strip():
+        return _run_openrouter_http(prompt, timeout=timeout)
+    raise RuntimeError(last_err or "OpenJarvis did not respond in time")
+
+
+def call_openjarvis_coach(user_message: str, date_str: str) -> tuple[str, list[dict[str, Any]]]:
+    """Invoke `jarvis ask`, parse structured JSON actions across all 5 modules, and apply them."""
+    snapshot = get_today_snapshot(date_str)
+    prompt = _build_prompt(user_message, date_str, snapshot)
+    stdout = _run_jarvis(prompt)
+
+    try:
+        parsed = _extract_json(stdout)
+        reply = str(parsed.get("reply") or "").strip() or "Got it — I've updated your LifeRebuild OS."
+        raw_actions = parsed.get("actions") if isinstance(parsed.get("actions"), list) else []
+        applied = apply_actions(date_str, raw_actions)
+        return reply, applied
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to parse JSON from jarvis ask: %s | raw=%s", exc, stdout[:500])
+        cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", stdout).strip()
+        return cleaned or "I received a response, though I couldn't parse structured updates from it.", []
+
+
+def generate_smart_day_plan(date_str: str, apply_schedule: bool = True) -> dict[str, Any]:
+    """Generate a proactive daily briefing and optimized hour-by-hour schedule."""
+    snapshot = get_today_snapshot(date_str)
+    pending_tasks = [
+        {"id": t["id"], "title": t["title"], "time": t["scheduled_time"], "duration_min": t["duration_min"], "category": t["category"]}
+        for t in snapshot["tasks"] if not t["completed"]
+    ]
+    unchecked_habits = [
+        {"title": h["title"], "period": h["routine_period"], "streak": h["streak"]}
+        for h in snapshot["habits"] if not h["completed"]
+    ]
+    goals_brief = [
+        {"title": g["title"], "timeframe": g["timeframe"], "progress_pct": g["progress_pct"]}
+        for g in snapshot["goals"]
+    ]
+    ci = snapshot["checkin"]
+
+    prompt = f"""You are Jarvis Executive Coach. Analyze the user's current state and build an optimized, realistic hour-by-hour day plan.
+{_hkt_now_banner()}
+If the user's energy or sleep is low, schedule lighter recovery blocks and protect deep work in peak hours.
+
+State (JSON):
+{json.dumps({
+    "date": date_str,
+    "mood": ci["mood"],
+    "energy": ci["energy"],
+    "sleep_hours": ci["sleep_hours"],
+    "sleep_quality": ci["sleep_quality"],
+    "pending_tasks": pending_tasks,
+    "unchecked_habits": unchecked_habits,
+    "active_goals": goals_brief,
+}, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "briefing": "2-3 sentences of proactive executive coaching advice (in Traditional Chinese with key English terms if natural) tailored to today's energy, sleep, and priorities.",
+  "schedule": [
+    {{"time": "09:00", "duration_min": 60, "title": "Deep Work: ...", "category": "focus|fitness|nutrition|wellness|personal", "reason": "Why this slot"}},
+    ...
+  ]
+}}
+
+Rules:
+- Include 4 to 6 high-impact time blocks covering pending tasks, key unchecked habits, or goal progress.
+- Use 24-hour HH:MM format. Keep titles concise (<60 chars).
+- Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    briefing = str(parsed.get("briefing") or "").strip() or "今日節奏已為你最佳化，建議優先完成核心專注任務並維持補水。"
+    raw_sched = parsed.get("schedule") if isinstance(parsed.get("schedule"), list) else []
+
+    clean_sched: list[dict[str, Any]] = []
+    for item in raw_sched[:8]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:140]
+        if not title:
+            continue
+        t_str = str(item.get("time") or "").strip()[:5]
+        dur = _clamp_int(item.get("duration_min"), 45, 10, 240)
+        cat = str(item.get("category") or "focus").strip().lower()
+        if cat not in {"focus", "fitness", "nutrition", "wellness", "personal"}:
+            cat = "focus"
+        reason = str(item.get("reason") or "").strip()[:140]
+        clean_sched.append({"time": t_str, "duration_min": dur, "title": title, "category": cat, "reason": reason})
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO daily_briefings (date, briefing, schedule_json, updated_at)
+            VALUES (?, ?, ?, datetime('now'))
+            ON CONFLICT(date) DO UPDATE SET
+                briefing = excluded.briefing,
+                schedule_json = excluded.schedule_json,
+                updated_at = datetime('now')
+            """,
+            (date_str, briefing, json.dumps(clean_sched, ensure_ascii=False)),
+        )
+        if apply_schedule and clean_sched:
+            # Replace only uncompleted tasks if none exist or append new smart blocks without duplicating titles
+            existing_titles = {
+                r["title"].strip().lower()
+                for r in conn.execute("SELECT title FROM tasks WHERE date = ?", (date_str,)).fetchall()
+            }
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (date_str,)
+            ).fetchone()[0]
+            for idx, blk in enumerate(clean_sched, start=1):
+                if blk["title"].strip().lower() in existing_titles:
+                    conn.execute(
+                        "UPDATE tasks SET scheduled_time = ?, duration_min = ?, category = ? WHERE date = ? AND lower(title) = ?",
+                        (blk["time"], blk["duration_min"], blk["category"], date_str, blk["title"].strip().lower()),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO tasks (date, title, scheduled_time, duration_min, category, sort_order, completed) VALUES (?, ?, ?, ?, ?, ?, 0)",
+                        (date_str, blk["title"], blk["time"], blk["duration_min"], blk["category"], max_order + idx),
+                    )
+
+    return {"date": date_str, "briefing": briefing, "schedule": clean_sched}
+
+
+def generate_health_insight(date_str: str) -> dict[str, Any]:
+    """Analyze recent 7-day nutrition, hydration, workout volume, and recovery via OpenJarvis."""
+    from db import get_progress
+
+    snapshot = get_today_snapshot(date_str)
+    prog = get_progress("7d", date_str)
+    ci = snapshot["checkin"]
+    s = snapshot["summary"]
+    g = snapshot["settings"]
+
+    payload = {
+        "today": {
+            "calories": s["calories"],
+            "calorie_goal": g["calorie_goal"],
+            "protein_g": s["protein_g"],
+            "protein_goal": g["protein_goal"],
+            "carbs_g": s["carbs_g"],
+            "fat_g": s["fat_g"],
+            "water_ml": s["water_ml"],
+            "water_goal_ml": g["water_goal_ml"],
+            "workouts": [{"exercise": w["exercise"], "sets": w["sets"], "reps": w["reps"], "weight_kg": w["weight_kg"]} for w in snapshot["workouts"]],
+            "sleep_hours": ci["sleep_hours"],
+            "energy": ci["energy"],
+        },
+        "7d_kpis": prog["kpis"],
+    }
+
+    prompt = f"""You are Jarvis Sports & Nutrition Coach. Analyze the user's 7-day health data and today's intake/training.
+Give concrete, actionable adjustments (in Traditional Chinese with clear numbers).
+
+Data (JSON):
+{json.dumps(payload, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "headline": "One-line diagnosis of today's nutrition, training & recovery status.",
+  "macro_advice": "Specific calorie/protein/carb/fat & hydration adjustment advice for the rest of today.",
+  "recovery_advice": "Specific training volume, rest, or sleep recovery recommendation.",
+  "action_items": ["Short concrete step 1", "Short concrete step 2", "Short concrete step 3"]
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    headline = str(parsed.get("headline") or "").strip() or "今日營養與訓練節奏穩定，建議補強蛋白質與水分。"
+    macro_advice = str(parsed.get("macro_advice") or "").strip() or "維持蛋白質達標並平均分配碳水與水分。"
+    recovery_advice = str(parsed.get("recovery_advice") or "").strip() or "保持 7.5 小時以上睡眠與組間 90 秒休息。"
+    items = [str(x).strip()[:120] for x in (parsed.get("action_items") or []) if str(x).strip()][:4]
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO health_insights (date, headline, macro_advice, recovery_advice, action_items_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(date) DO UPDATE SET
+                headline = excluded.headline,
+                macro_advice = excluded.macro_advice,
+                recovery_advice = excluded.recovery_advice,
+                action_items_json = excluded.action_items_json,
+                updated_at = datetime('now')
+            """,
+            (date_str, headline, macro_advice, recovery_advice, json.dumps(items, ensure_ascii=False)),
+        )
+
+    return {
+        "date": date_str,
+        "headline": headline,
+        "macro_advice": macro_advice,
+        "recovery_advice": recovery_advice,
+        "action_items": items,
+    }
+
+
+def _fetch_url_text(url: str) -> tuple[str, str]:
+    """Fetch a public HTTP(S) page and extract readable title + body text."""
+    from html.parser import HTMLParser
+    import httpx
+
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("URL must start with http:// or https://")
+
+    class _TextExtractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._skip_depth = 0
+            self._in_title = False
+            self.title_parts: list[str] = []
+            self.text_parts: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            t = tag.lower()
+            if t in {"script", "style", "noscript", "svg", "nav", "footer"}:
+                self._skip_depth += 1
+            elif t == "title":
+                self._in_title = True
+
+        def handle_endtag(self, tag: str) -> None:
+            t = tag.lower()
+            if t in {"script", "style", "noscript", "svg", "nav", "footer"} and self._skip_depth > 0:
+                self._skip_depth -= 1
+            elif t == "title":
+                self._in_title = False
+            elif t in {"p", "h1", "h2", "h3", "li", "br", "div", "article", "section"}:
+                self.text_parts.append("\n")
+
+        def handle_data(self, data: str) -> None:
+            if self._in_title:
+                self.title_parts.append(data.strip())
+            elif self._skip_depth == 0:
+                cleaned = " ".join(data.split())
+                if cleaned:
+                    self.text_parts.append(cleaned + " ")
+
+    with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": "LifeRebuild-Copilot/1.0"}) as client:
+        resp = client.get(url)
+        resp.raise_for_status()
+        raw_html = resp.text[:250_000]
+
+    parser = _TextExtractor()
+    parser.feed(raw_html)
+    title = " ".join(parser.title_parts).strip()[:140] or url
+    body = re.sub(r"\n{2,}", "\n", "".join(parser.text_parts)).strip()
+    return title, body[:9000]
+
+
+def analyze_reading_page(date_str: str, url: str = "", text: str = "", question: str = "") -> dict[str, Any]:
+    """Read a URL or pasted text and produce Traditional Chinese structured advice + actionable tasks."""
+    source_url = url.strip()
+    source_title = "Pasted Note"
+    content = text.strip()
+
+    if source_url and not content:
+        source_title, content = _fetch_url_text(source_url)
+    elif source_url and content:
+        source_title = source_url
+
+    if not content:
+        raise ValueError("Please provide a valid URL or paste some text to analyze.")
+
+    q = question.strip() or "請幫我摘要重點，並告訴我對我而言最好的解決方案與行動建議。"
+    snapshot = get_today_snapshot(date_str)
+    goals_titles = [g["title"] for g in snapshot["goals"][:5]]
+
+    prompt = f"""You are Jarvis Reading & Decision Copilot.
+Analyze the following content and answer the user's question in Traditional Chinese (繁體中文), tailored to their active personal goals: {json.dumps(goals_titles, ensure_ascii=False)}.
+
+Source title: {source_title}
+User question: {q}
+
+Content:
+\"\"\"
+{content[:8000]}
+\"\"\"
+
+Return ONLY valid JSON matching:
+{{
+  "summary": "Clear, structured Traditional Chinese summary of the core insights (2-4 sentences).",
+  "best_solution": "Direct, practical recommendation answering '{q}' for the user in Traditional Chinese.",
+  "takeaways": [
+    "Actionable takeaway / task 1 (concise, can be added directly to Today's tasks)",
+    "Actionable takeaway / task 2",
+    "Actionable takeaway / task 3"
+  ]
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    summary = str(parsed.get("summary") or "").strip() or "已完成內容重點整理。"
+    best_solution = str(parsed.get("best_solution") or "").strip() or "建議將下列關鍵行動拆解為今日的專注時段逐步執行。"
+    takeaways = [str(x).strip()[:140] for x in (parsed.get("takeaways") or []) if str(x).strip()][:5]
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO reading_notes (date, source_url, source_title, question, summary, best_solution, takeaways_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (date_str, source_url, source_title, q, summary, best_solution, json.dumps(takeaways, ensure_ascii=False)),
+        )
+        note_id = int(cur.lastrowid)
+
+    return {
+        "id": note_id,
+        "date": date_str,
+        "source_url": source_url,
+        "source_title": source_title,
+        "question": q,
+        "summary": summary,
+        "best_solution": best_solution,
+        "takeaways": takeaways,
+    }
+
+
+def generate_habit_advice(habit_id: int, date_str: str) -> dict[str, Any]:
+    """Analyze an individual habit's 30-day history and weekday miss patterns via OpenJarvis."""
+    from db import get_habit_detail
+
+    detail = get_habit_detail(habit_id, date_str, 30)
+    if detail is None:
+        raise ValueError("Habit not found")
+
+    prompt = f"""You are Jarvis Habit & Behavior Coach.
+{_hkt_now_banner()}
+Analyze this specific habit's 30-day consistency and weekday pattern, and give concise, practical coaching advice (in Traditional Chinese with clear numbers).
+
+Habit data (JSON):
+{json.dumps({
+    "title": detail["habit"]["title"],
+    "period": detail["habit"]["routine_period"],
+    "target": detail["habit"]["target_label"],
+    "current_streak": detail["streak"],
+    "best_streak": detail["best_streak"],
+    "days_done_30d": detail["days_done"],
+    "completion_rate_pct": detail["completion_rate"],
+    "weekday_stats": detail["weekday_stats"],
+}, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "pattern": "1-sentence observation spotting which days/periods the user succeeds or misses most.",
+  "advice": "2 sentences of tailored, encouraging coaching advice to raise consistency.",
+  "tip": "One concrete micro-action or cue the user can apply today."
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    return {
+        "habit_id": habit_id,
+        "pattern": str(parsed.get("pattern") or "").strip() or f"過去 30 天完成率為 {detail['completion_rate']}%。",
+        "advice": str(parsed.get("advice") or "").strip() or "建議將這個習慣綁定在每天固定發生的事件之後，降低啟動阻力。",
+        "tip": str(parsed.get("tip") or "").strip() or "今天先完成最小版本（2 分鐘）來延續連續天數。",
+    }
+
+
+def generate_workout_progression_advice(date_str: str) -> dict[str, Any]:
+    """Analyze 7-day vs 30-day training volume and PPL progressive overload targets via OpenJarvis."""
+    from datetime import datetime, timedelta
+    from db import get_smart_exercise_targets
+
+    anchor = datetime.strptime(date_str, "%Y-%m-%d").date()
+    start_7d = (anchor - timedelta(days=6)).isoformat()
+    start_30d = (anchor - timedelta(days=29)).isoformat()
+
+    with get_conn() as conn:
+        vol_7d_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(sets * reps * CASE WHEN weight_kg > 0 THEN weight_kg ELSE 1 END), 0) AS vol,
+                   COUNT(*) AS entries,
+                   COUNT(DISTINCT date) AS days
+            FROM workouts
+            WHERE date >= ? AND date <= ?
+            """,
+            (start_7d, date_str),
+        ).fetchone()
+        vol_30d_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(sets * reps * CASE WHEN weight_kg > 0 THEN weight_kg ELSE 1 END), 0) AS vol,
+                   COUNT(*) AS entries,
+                   COUNT(DISTINCT date) AS days
+            FROM workouts
+            WHERE date >= ? AND date <= ?
+            """,
+            (start_30d, date_str),
+        ).fetchone()
+        targets = get_smart_exercise_targets(conn)
+        recent_rows = conn.execute(
+            """
+            SELECT date, exercise, sets, reps, weight_kg
+            FROM workouts
+            WHERE date >= ? AND date <= ?
+            ORDER BY date DESC, id DESC
+            LIMIT 25
+            """,
+            (start_30d, date_str),
+        ).fetchall()
+
+    weekly_vol = round(float(vol_7d_row["vol"] or 0), 1)
+    monthly_vol = round(float(vol_30d_row["vol"] or 0), 1)
+    sample_targets = [
+        {
+            "exercise": v["exercise"],
+            "last_date": v["last_date"],
+            "last": v["last_label"],
+            "suggested_next": v["next_target"]["label"],
+        }
+        for v in list(targets.values())[:10]
+    ]
+    recent_logs = [dict(r) for r in recent_rows[:12]]
+
+    prompt = f"""You are Jarvis Strength & Progressive Overload Coach.
+{_hkt_now_banner()}
+Analyze the user's 7-day vs 30-day training volume and exercise progression, and provide concise, actionable PPL progressive overload advice in Traditional Chinese.
+
+Training Metrics (JSON):
+{json.dumps({
+    "anchor_date": date_str,
+    "weekly_volume_kg_7d": weekly_vol,
+    "weekly_sessions_7d": int(vol_7d_row["days"] or 0),
+    "monthly_volume_kg_30d": monthly_vol,
+    "monthly_sessions_30d": int(vol_30d_row["days"] or 0),
+    "smart_targets": sample_targets,
+    "recent_logs": recent_logs,
+}, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "summary": "2 concise sentences analyzing weekly/monthly volume balance, recovery, and PPL progressive overload momentum.",
+  "recommendations": [
+    "Specific progression recommendation 1 (with kg/reps)",
+    "Specific progression recommendation 2",
+    "Specific recovery/volume tip 3"
+  ]
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    summary = str(parsed.get("summary") or "").strip() or (
+        f"近 7 天累積訓練量為 {weekly_vol:g} kg（{int(vol_7d_row['days'] or 0)} 次訓練），近 30 天為 {monthly_vol:g} kg。保持主項漸進超負荷，當某組穩定達成目標上限次數時即可微調增加重量或次數。"
+    )
+    recs_raw = parsed.get("recommendations")
+    if isinstance(recs_raw, list):
+        recs = [str(r).strip() for r in recs_raw if str(r).strip()][:4]
+    else:
+        recs = []
+    if not recs:
+        recs = [f"{t['exercise']}：上次 {t['last']} → 下次目標 {t['suggested_next']}" for t in sample_targets[:3]]
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO workout_insights (date, summary, weekly_volume_kg, monthly_volume_kg, recommendations_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(date) DO UPDATE SET
+                summary = excluded.summary,
+                weekly_volume_kg = excluded.weekly_volume_kg,
+                monthly_volume_kg = excluded.monthly_volume_kg,
+                recommendations_json = excluded.recommendations_json,
+                updated_at = datetime('now')
+            """,
+            (date_str, summary, weekly_vol, monthly_vol, json.dumps(recs, ensure_ascii=False)),
+        )
+
+    return {
+        "date": date_str,
+        "summary": summary,
+        "weekly_volume_kg": weekly_vol,
+        "monthly_volume_kg": monthly_vol,
+        "recommendations": recs,
+    }
+
+
+def generate_habit_levelup_suggestion(habit_id: int, date_str: str) -> dict[str, Any]:
+    """Check habit consistency and suggest stepping up difficulty tier via OpenJarvis."""
+    from db import get_habit_detail
+
+    detail = get_habit_detail(habit_id, date_str, 30)
+    if detail is None:
+        raise ValueError("Habit not found")
+
+    with get_conn() as conn:
+        hrow = conn.execute(
+            "SELECT difficulty_tier, difficulty_tiers_json, bare_minimum FROM habits WHERE id = ?",
+            (habit_id,),
+        ).fetchone()
+    try:
+        tiers = [str(x).strip() for x in json.loads((hrow["difficulty_tiers_json"] if hrow else "[]") or "[]") if str(x).strip()]
+    except json.JSONDecodeError:
+        tiers = []
+    cur_tier = max(1, int((hrow["difficulty_tier"] if hrow else 1) or 1))
+    next_tier = min(cur_tier + 1, len(tiers)) if tiers else cur_tier + 1
+    next_label = tiers[next_tier - 1] if tiers and next_tier <= len(tiers) else ""
+
+    prompt = f"""You are Jarvis Habit Progression Coach.
+{_hkt_now_banner()}
+Evaluate whether this habit is ready for a difficulty level-up based on its streak and 30-day rate, and reply in Traditional Chinese (繁體中文).
+
+Data (JSON):
+{json.dumps({
+    "title": detail["habit"]["title"],
+    "current_tier": cur_tier,
+    "tiers": tiers,
+    "bare_minimum": hrow["bare_minimum"] if hrow else "",
+    "current_streak_days": detail["streak"],
+    "completion_rate_pct": detail["completion_rate"],
+}, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "ready": true,
+  "suggested_tier": {next_tier},
+  "suggested_label": "{next_label or 'Next progressive target'}",
+  "rationale": "2 concise sentences in Traditional Chinese explaining why they are ready (or should stabilize first) and the exact next-level target."
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    ready = bool(parsed.get("ready", detail["streak"] >= 7 or detail["completion_rate"] >= 75))
+    s_tier = _clamp_int(parsed.get("suggested_tier"), next_tier, 1, max(3, len(tiers) + 1))
+    s_label = str(parsed.get("suggested_label") or next_label or f"Tier {s_tier}").strip()
+    rationale = str(parsed.get("rationale") or "").strip() or (
+        f"你已穩定維持 {detail['streak']} 天連續紀錄（30天完成率 {detail['completion_rate']}%），建議升級至 Tier {s_tier}：「{s_label}」。"
+    )
+    return {
+        "habit_id": habit_id,
+        "ready": ready,
+        "current_tier": cur_tier,
+        "suggested_tier": s_tier,
+        "suggested_label": s_label,
+        "rationale": rationale,
+    }
+
+
+ALLOWED_GRADES = ("A+", "A", "A-", "B+", "B", "B-", "C+", "C", "C-", "D", "F")
+GRADE_SCORES = {"A+": 12, "A": 11, "A-": 10, "B+": 9, "B": 8, "B-": 7, "C+": 6, "C": 5, "C-": 4, "D": 2, "F": 1}
+
+
+def _normalize_grade(raw: Any, fallback: str = "B") -> str:
+    val = str(raw or "").strip().upper()
+    return val if val in ALLOWED_GRADES else fallback
+
+
+def _fallback_section_grades(metrics: dict[str, Any]) -> dict[str, str]:
+    gym_s = metrics.get("gym", {}).get("sessions", 0)
+    gym_g = "A" if gym_s >= 12 else "B+" if gym_s >= 8 else "B-" if gym_s >= 4 else "C" if gym_s >= 1 else "D"
+
+    nut_d = metrics.get("nutrition", {}).get("days_logged", 0)
+    nut_g = "A-" if nut_d >= 20 else "B" if nut_d >= 10 else "C+" if nut_d >= 3 else "D"
+
+    hab_r = metrics.get("habits", {}).get("avg_rate_pct", 0)
+    hab_g = "A+" if hab_r >= 90 else "A" if hab_r >= 80 else "B+" if hab_r >= 70 else "B" if hab_r >= 60 else "C" if hab_r >= 45 else "D"
+
+    sp_s = metrics.get("study", {}).get("sessions", 0) + metrics.get("practice", {}).get("sessions", 0)
+    sp_g = "A" if sp_s >= 15 else "B+" if sp_s >= 8 else "B-" if sp_s >= 3 else "C" if sp_s >= 1 else "D"
+
+    wb_d = metrics.get("wellbeing", {}).get("days_logged", 0)
+    wb_sleep = metrics.get("wellbeing", {}).get("avg_sleep_hours", 0)
+    wb_g = "A-" if (wb_d >= 15 and wb_sleep >= 6.8) else "B" if wb_d >= 7 else "C+" if wb_d >= 1 else "D"
+
+    return {
+        "gym": gym_g,
+        "nutrition": nut_g,
+        "habits": hab_g,
+        "study_practice": sp_g,
+        "wellbeing": wb_g,
+    }
+
+
+def _score_to_grade(avg_score: float) -> str:
+    best = "B"
+    best_diff = 99.0
+    for g, s in GRADE_SCORES.items():
+        diff = abs(s - avg_score)
+        if diff < best_diff:
+            best_diff = diff
+            best = g
+    return best
+
+
+def generate_monthly_review(date_str: str) -> dict[str, Any]:
+    """Analyze all domains over 30 days and produce a graded Traditional Chinese Monthly Executive Review."""
+    from db import gather_monthly_review_metrics
+
+    with get_conn() as conn:
+        metrics = gather_monthly_review_metrics(conn, date_str)
+
+    fallback_sections = _fallback_section_grades(metrics)
+    fallback_overall = _score_to_grade(
+        sum(GRADE_SCORES[g] for g in fallback_sections.values()) / len(fallback_sections)
+    )
+
+    prompt = f"""You are Jarvis Personal Life OS Executive Reviewer & Automatic Improvement Engine.
+{_hkt_now_banner()}
+Analyze the user's complete 30-day metrics across Gym PPL progression, Nutrition & Macros, Routines Consistency, Study & Skill Practice, and Mood & Sleep trends.
+Assign an academic letter grade (strictly one of: A+, A, A-, B+, B, B-, C+, C, C-, D, F) for the OVERALL month AND individually for each of the 5 sections:
+- gym (Gym Progression)
+- nutrition (Nutrition & Macros)
+- habits (Routines Consistency)
+- study_practice (Study & Skill Practice)
+- wellbeing (Mood & Sleep)
+
+Write concise, motivating, data-backed feedback in Traditional Chinese (繁體中文) for every section and concrete recommendations for next month.
+
+30-Day Aggregated Metrics (JSON):
+{json.dumps(metrics, ensure_ascii=False)}
+
+Return ONLY valid JSON matching:
+{{
+  "overall_grade": "A-|B+|...",
+  "section_grades": {{
+    "gym": "A+",
+    "nutrition": "B+",
+    "habits": "A",
+    "study_practice": "B",
+    "wellbeing": "B+"
+  }},
+  "headline": "Concise Traditional Chinese headline summarizing the month",
+  "executive_summary": "3-4 sentences synthesizing overall momentum, strongest wins, and main bottleneck across all domains.",
+  "domain_highlights": {{
+    "gym": "1-2 sentences in Traditional Chinese on PPL lifts & training volume",
+    "nutrition": "1-2 sentences in Traditional Chinese on Calories & Protein consistency",
+    "habits": "1-2 sentences in Traditional Chinese on Routine consistency & tier upgrades",
+    "study_practice": "1-2 sentences in Traditional Chinese on Study hours, focus, and Skill Practice curves",
+    "wellbeing": "1-2 sentences in Traditional Chinese on Mood, Energy & Sleep trend"
+  }},
+  "recommendations": [
+    {{"category": "Workout", "title": "Specific lift weight/rep increase", "detail": "Concrete actionable step for next month"}},
+    {{"category": "Habit", "title": "Habit difficulty tier upgrade or adjustment", "detail": "Concrete actionable step"}},
+    {{"category": "Study & Practice", "title": "Focus or practice optimization", "detail": "Concrete actionable step"}},
+    {{"category": "Schedule & Recovery", "title": "Sleep/macro/time-block adjustment", "detail": "Concrete actionable step"}}
+  ]
+}}
+
+Output strict JSON only."""
+
+    stdout = _run_jarvis(prompt)
+    parsed = _extract_json(stdout)
+    month_key = metrics["month"]
+
+    sg_raw = parsed.get("section_grades") if isinstance(parsed.get("section_grades"), dict) else {}
+    section_grades = {
+        key: _normalize_grade(sg_raw.get(key), fallback_sections[key])
+        for key in ("gym", "nutrition", "habits", "study_practice", "wellbeing")
+    }
+    overall_grade = _normalize_grade(parsed.get("overall_grade"), fallback_overall)
+
+    headline = str(parsed.get("headline") or "").strip() or f"{month_key} 月度表現總覽與進化藍圖"
+    exec_summary = str(parsed.get("executive_summary") or "").strip() or (
+        f"本月共完成 {metrics['gym']['sessions']} 次重量訓練（總量 {metrics['gym']['volume_kg']:g} kg）、"
+        f"{metrics['study']['total_hours']} 小時學習與 {metrics['practice']['sessions']} 次技能練習，"
+        f"習慣平均完成率 {metrics['habits']['avg_rate_pct']}%、平均睡眠 {metrics['wellbeing']['avg_sleep_hours']} 小時。"
+    )
+    dh = parsed.get("domain_highlights") if isinstance(parsed.get("domain_highlights"), dict) else {}
+    study_practice_fb = str(
+        dh.get("study_practice")
+        or (f"{dh.get('study', '')} {dh.get('practice', '')}".strip())
+        or (
+            f"學習總時數 {metrics['study']['total_hours']} 小時（專注 {metrics['study']['avg_focus']}/10），"
+            f"技能練習 {metrics['practice']['sessions']} 次共 {metrics['practice']['total_min']} 分鐘。"
+        )
+    )
+    highlights = {
+        "gym": str(dh.get("gym") or f"近 30 天重訓 {metrics['gym']['sessions']} 次，累積訓練量 {metrics['gym']['volume_kg']:g} kg。"),
+        "nutrition": str(dh.get("nutrition") or f"平均每日 {metrics['nutrition']['avg_calories']} kcal / 蛋白質 {metrics['nutrition']['avg_protein_g']} g。"),
+        "habits": str(dh.get("habits") or f"每日習慣平均達成率 {metrics['habits']['avg_rate_pct']}%。"),
+        "study_practice": study_practice_fb,
+        "wellbeing": str(dh.get("wellbeing") or f"平均心情 {metrics['wellbeing']['avg_mood']}/10、睡眠 {metrics['wellbeing']['avg_sleep_hours']} 小時。"),
+    }
+    recs_raw = parsed.get("recommendations") if isinstance(parsed.get("recommendations"), list) else []
+    recs = []
+    for r in recs_raw[:5]:
+        if isinstance(r, dict) and r.get("title"):
+            recs.append({
+                "category": str(r.get("category") or "Next Month"),
+                "title": str(r.get("title") or "").strip(),
+                "detail": str(r.get("detail") or "").strip(),
+            })
+    if not recs:
+        recs = [
+            {"category": "Workout", "title": "維持主項漸進超負荷", "detail": "當主項達成目標次數上限時，下次訓練微幅增加 2.5 kg。"},
+            {"category": "Habit", "title": "升級穩定習慣難度", "detail": "將連續 7 天以上的習慣調升一個 Tier，並為高壓日保留 Bare-Minimum。"},
+            {"category": "Nutrition", "title": "穩定蛋白質達標", "detail": f"對準每日 {metrics['nutrition']['protein_goal']} g 蛋白質目標以支撐訓練恢復。"},
+        ]
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO monthly_reviews (
+                month, headline, executive_summary, overall_grade, section_grades_json,
+                domain_highlights_json, recommendations_json, metrics_json, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(month) DO UPDATE SET
+                headline = excluded.headline,
+                executive_summary = excluded.executive_summary,
+                overall_grade = excluded.overall_grade,
+                section_grades_json = excluded.section_grades_json,
+                domain_highlights_json = excluded.domain_highlights_json,
+                recommendations_json = excluded.recommendations_json,
+                metrics_json = excluded.metrics_json,
+                updated_at = datetime('now')
+            """,
+            (
+                month_key,
+                headline,
+                exec_summary,
+                overall_grade,
+                json.dumps(section_grades, ensure_ascii=False),
+                json.dumps(highlights, ensure_ascii=False),
+                json.dumps(recs, ensure_ascii=False),
+                json.dumps(metrics, ensure_ascii=False),
+            ),
+        )
+
+    return {
+        "month": month_key,
+        "headline": headline,
+        "executive_summary": exec_summary,
+        "overall_grade": overall_grade,
+        "section_grades": section_grades,
+        "domain_highlights": highlights,
+        "recommendations": recs,
+        "metrics": metrics,
+    }
+
+
+def generate_lapse_solution(
+    target_name: str,
+    target_type: str,
+    habit_id: int | None,
+    days_lapsed: int,
+    reason: str,
+    date_str: str,
+) -> dict[str, Any]:
+    """Generate a practical prevention strategy for a 14+ day lapse and store it in the Experience Vault."""
+    prompt = f"""You are Jarvis Behavioral Coach.
+{_hkt_now_banner()}
+The user had a {days_lapsed}-day lapse on "{target_name}" (type: {target_type}).
+User's reflection on why they stopped:
+"{reason}"
+
+Generate a concise, compassionate, concrete prevention solution (2-3 actionable sentences) in Traditional Chinese (繁體中文) so they can resume smoothly (e.g., using Bare-Minimum mode, cue stacking, or adjusting schedule friction) and avoid repeating this exact bottleneck.
+
+Return ONLY valid JSON:
+{{"solution": "..."}}"""
+
+    solution = ""
+    try:
+        stdout = _run_jarvis(prompt)
+        parsed = _extract_json(stdout)
+        solution = str(parsed.get("solution") or "").strip()
+    except Exception:
+        solution = ""
+
+    if not solution:
+        solution = (
+            f"針對「{target_name}」中斷原因，建議先以 Bare-Minimum 最低門檻重新啟動 3 天（減少摩擦力），"
+            f"並固定綁定在每天一個既有行程之後，遇到高壓日直接切換低能量模式保底。"
+        )
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO lapse_lessons (habit_id, target_name, target_type, days_lapsed, reason, solution, status, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, 'saved', datetime('now'))
+            """,
+            (
+                habit_id,
+                target_name.strip(),
+                target_type.strip() or "habit",
+                max(0, int(days_lapsed)),
+                reason.strip(),
+                solution,
+            ),
+        )
+        lesson_id = cur.lastrowid
+        row = conn.execute("SELECT * FROM lapse_lessons WHERE id = ?", (lesson_id,)).fetchone()
+    return dict(row)
+
+
+def send_web_push_to_all(
+    title: str,
+    body: str,
+    url: str = "/",
+    tag: str = "jarvis-sentinel",
+) -> tuple[int, int, str]:
+    """Send native Web Push notification to all subscribed iPad / browser endpoints using auto-generated VAPID keys."""
+    from db import ensure_vapid_keys, list_push_subscriptions
+
+    try:
+        from pywebpush import WebPushException, webpush
+    except ImportError as exc:
+        return 0, 0, f"pywebpush not installed: {exc}"
+
+    with get_conn() as conn:
+        _, priv_pem, subj = ensure_vapid_keys(conn)
+        subs = list_push_subscriptions(conn)
+
+    if not subs:
+        return 0, 0, "No subscribed devices yet"
+
+    payload = json.dumps({"title": title, "body": body, "url": url, "tag": tag}, ensure_ascii=False)
+    sent = 0
+    stale_ids: list[int] = []
+    last_err = ""
+    for sub in subs:
+        try:
+            webpush(
+                subscription_info={
+                    "endpoint": sub["endpoint"],
+                    "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]},
+                },
+                data=payload,
+                vapid_private_key=priv_pem,
+                vapid_claims={"sub": subj},
+                ttl=3600,
+            )
+            sent += 1
+        except WebPushException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status in (404, 410):
+                stale_ids.append(int(sub["id"]))
+            last_err = str(exc)[:140]
+        except Exception as exc:
+            last_err = str(exc)[:140]
+
+    if stale_ids:
+        with get_conn() as conn:
+            conn.executemany("DELETE FROM push_subscriptions WHERE id = ?", [(i,) for i in stale_ids])
+
+    return sent, len(subs), (last_err or "OK")
+
+
+def evaluate_email_with_openjarvis(
+    subject: str,
+    sender: str,
+    received_at: str,
+    body_preview: str,
+    today_str: str,
+) -> dict[str, Any]:
+    """Use OpenJarvis to filter academic/programme alerts vs newsletters."""
+    prompt = f"""You are Jarvis Smart Email Sentinel (Academic & Programme Change Watcher).
+{_hkt_now_banner()}
+Evaluate the incoming email below strictly for:
+1. Exam or course grades released ("grade")
+2. Programme / curriculum / degree requirement changes ("programme")
+3. Class cancellations, timetable shifts, makeup classes, or venue changes ("schedule")
+4. Urgent academic, registration, or assignment deadlines ("deadline")
+
+IGNORE newsletters, marketing digests, club promotions, weekly roundups, receipts, and casual FYI emails ("is_urgent": false, "category": "ignore").
+
+Email metadata:
+- Subject: {subject}
+- Sender: {sender}
+- Received: {received_at}
+- Body / Preview: {body_preview[:1800]}
+
+Return ONLY valid JSON:
+{{
+  "is_urgent": true,
+  "category": "grade|programme|schedule|deadline|ignore",
+  "summary": "Concise Traditional Chinese (繁體中文) 1-2 sentence alert summary with key facts, course codes, or new times.",
+  "action_title": "Short actionable task/event title if a schedule/deadline item should be added to Plan, else empty string",
+  "action_date": "YYYY-MM-DD if a specific date is mentioned (otherwise {today_str} or empty string)",
+  "action_time": "HH:MM (24h, e.g. 09:00) if time is mentioned, else 09:00"
+}}
+
+Output strict JSON only."""
+
+    try:
+        stdout = _run_jarvis(prompt)
+        parsed = _extract_json(stdout)
+    except Exception:
+        # Deterministic keyword fallback if LLM times out
+        blob = f"{subject} {body_preview}".lower()
+        is_news = any(k in blob for k in ("unsubscribe", "newsletter", "weekly digest", "promo", "sale", "電子報"))
+        if is_news:
+            return {"is_urgent": False, "category": "ignore", "summary": "", "action_title": "", "action_date": "", "action_time": "09:00"}
+        if any(k in blob for k in ("grade", "gpa", "score", "exam result", "成績", "放榜")):
+            cat = "grade"
+        elif any(k in blob for k in ("programme", "curriculum", "syllabus", "major", "課程變更", "學制")):
+            cat = "programme"
+        elif any(k in blob for k in ("cancel", "resched", "timetable", "venue", "room", "停課", "調課", "改期")):
+            cat = "schedule"
+        elif any(k in blob for k in ("deadline", "due", "urgent", "截止", "最後期限")):
+            cat = "deadline"
+        else:
+            return {"is_urgent": False, "category": "ignore", "summary": "", "action_title": "", "action_date": "", "action_time": "09:00"}
+        return {
+            "is_urgent": True,
+            "category": cat,
+            "summary": f"重要通知：{subject}（來自 {sender or '學校/課程系統'}）。",
+            "action_title": subject[:80],
+            "action_date": today_str,
+            "action_time": "09:00",
+        }
+
+    is_urgent = bool(parsed.get("is_urgent"))
+    cat = str(parsed.get("category") or "ignore").strip().lower()
+    if cat not in ("grade", "programme", "schedule", "deadline", "ignore"):
+        cat = "deadline" if is_urgent else "ignore"
+    if cat == "ignore":
+        is_urgent = False
+
+    action_date = str(parsed.get("action_date") or "").strip()
+    if action_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", action_date):
+        action_date = today_str
+    action_time = str(parsed.get("action_time") or "09:00").strip()
+    if not re.match(r"^\d{2}:\d{2}$", action_time):
+        action_time = "09:00"
+
+    return {
+        "is_urgent": is_urgent,
+        "category": cat,
+        "summary": str(parsed.get("summary") or subject).strip(),
+        "action_title": str(parsed.get("action_title") or "").strip()[:120],
+        "action_date": action_date,
+        "action_time": action_time,
+    }
+
+
+def _refresh_ms_graph_token(raw_cfg: dict[str, str]) -> str | None:
+    import urllib.parse
+    import urllib.request
+
+    refresh = raw_cfg.get("ms_graph_refresh_token", "").strip()
+    client_id = raw_cfg.get("ms_graph_client_id", "").strip()
+    tenant = raw_cfg.get("ms_graph_tenant_id", "common").strip() or "common"
+    if not refresh or not client_id:
+        return None
+    url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    body = urllib.parse.urlencode({
+        "client_id": client_id,
+        "grant_type": "refresh_token",
+        "refresh_token": refresh,
+        "scope": "https://graph.microsoft.com/Mail.Read offline_access",
+    }).encode("utf-8")
+    req = urllib.request.Request(url, data=body, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        tok = json.loads(resp.read().decode("utf-8"))
+    new_access = str(tok.get("access_token") or "").strip()
+    new_refresh = str(tok.get("refresh_token") or "").strip()
+    if new_access:
+        with get_conn() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('ms_graph_access_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (new_access,),
+            )
+            if new_refresh:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('ms_graph_refresh_token', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (new_refresh,),
+                )
+    return new_access or None
+
+
+def fetch_ms_graph_messages(raw_cfg: dict[str, str], top: int = 12) -> list[dict[str, Any]]:
+    import urllib.error
+    import urllib.request
+
+    token = raw_cfg.get("ms_graph_access_token", "").strip()
+    if not token:
+        token = _refresh_ms_graph_token(raw_cfg) or ""
+    if not token:
+        raise RuntimeError("Microsoft Graph access token is not configured")
+
+    url = (
+        f"https://graph.microsoft.com/v1.0/me/messages"
+        f"?$top={top}&$select=id,subject,from,receivedDateTime,bodyPreview&$orderby=receivedDateTime%20desc"
+    )
+    for attempt in range(2):
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return list(data.get("value") or [])
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                refreshed = _refresh_ms_graph_token(raw_cfg)
+                if refreshed:
+                    token = refreshed
+                    continue
+            raise RuntimeError(f"MS Graph HTTP {exc.code}: {exc.reason}") from exc
+    return []
+
+
+def process_email_record(
+    message_id: str,
+    subject: str,
+    sender: str,
+    received_at: str,
+    body_preview: str,
+    today_str: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate a single email, persist if urgent, and trigger native Web Push to all subscribed devices."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    ds = today_str or datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
+    ev = evaluate_email_with_openjarvis(subject, sender, received_at, body_preview, ds)
+
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO seen_emails (message_id) VALUES (?)", (message_id,))
+        if not ev["is_urgent"]:
+            return {"is_urgent": False, "category": "ignore", "alert": None, "push_sent": False}
+
+        conn.execute(
+            """
+            INSERT INTO email_alerts (
+                message_id, subject, sender, received_at, category, summary,
+                action_title, action_date, action_time, push_sent
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            ON CONFLICT(message_id) DO UPDATE SET
+                summary = excluded.summary,
+                category = excluded.category,
+                action_title = excluded.action_title,
+                action_date = excluded.action_date,
+                action_time = excluded.action_time
+            """,
+            (
+                message_id,
+                subject.strip() or "(No Subject)",
+                sender.strip(),
+                received_at.strip(),
+                ev["category"],
+                ev["summary"],
+                ev["action_title"],
+                ev["action_date"],
+                ev["action_time"],
+            ),
+        )
+        row = dict(conn.execute("SELECT * FROM email_alerts WHERE message_id = ?", (message_id,)).fetchone())
+
+    cat_lbl = {
+        "grade": "成績發布",
+        "programme": "課程/學制變更",
+        "schedule": "課表/停課異動",
+        "deadline": "重要截止日",
+    }.get(ev["category"], "重要通知")
+    push_title = f"[{cat_lbl}] {subject.strip() or '重要通知'}"
+    sent_cnt, _, _ = send_web_push_to_all(push_title[:100], ev["summary"][:220], url="/", tag=f"sentinel-{row['id']}")
+    if sent_cnt > 0:
+        with get_conn() as conn:
+            conn.execute("UPDATE email_alerts SET push_sent = 1 WHERE id = ?", (row["id"],))
+        row["push_sent"] = 1
+
+    return {"is_urgent": True, "category": ev["category"], "alert": row, "push_sent": sent_cnt > 0}
+
+
+def run_email_sentinel_cycle() -> dict[str, Any]:
+    """Poll MS Graph for unseen messages, filter with OpenJarvis, save alerts & send Web Push."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from db import get_sentinel_config_raw
+
+    now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+    now_str = now_hkt.strftime("%Y-%m-%d %H:%M HKT")
+    today_str = now_hkt.date().isoformat()
+
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+        seen_ids = {r["message_id"] for r in conn.execute("SELECT message_id FROM seen_emails").fetchall()}
+
+    if not (raw_cfg["ms_graph_access_token"].strip() or (raw_cfg["ms_graph_refresh_token"].strip() and raw_cfg["ms_graph_client_id"].strip())):
+        status_msg = "MS Graph not connected"
+        with get_conn() as conn:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
+            conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (status_msg,))
+        return {"ok": False, "checked": 0, "alerts_created": 0, "status": status_msg}
+
+    try:
+        msgs = fetch_ms_graph_messages(raw_cfg, top=15)
+    except Exception as exc:
+        err_msg = f"Error: {str(exc)[:120]}"
+        with get_conn() as conn:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
+            conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (err_msg,))
+        return {"ok": False, "checked": 0, "alerts_created": 0, "status": err_msg}
+
+    checked = 0
+    created = 0
+    for m in msgs:
+        mid = str(m.get("id") or "").strip()
+        if not mid or mid in seen_ids:
+            continue
+        checked += 1
+        subj = str(m.get("subject") or "(No Subject)")
+        frm = m.get("from", {}).get("emailAddress", {}) if isinstance(m.get("from"), dict) else {}
+        sender = f"{frm.get('name', '')} <{frm.get('address', '')}>".strip(" <>")
+        rec_at = str(m.get("receivedDateTime") or "")
+        preview = str(m.get("bodyPreview") or "")
+        res = process_email_record(mid, subj, sender, rec_at, preview, today_str)
+        if res["is_urgent"]:
+            created += 1
+
+    status_msg = f"Checked {checked} new email(s), {created} urgent alert(s)"
+    with get_conn() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
+        conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (status_msg,))
+    return {"ok": True, "checked": checked, "alerts_created": created, "status": status_msg}
+
+
+

@@ -1,0 +1,1633 @@
+"""FastAPI backend for LifeRebuild Personal Life OS."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from coach import (
+    analyze_reading_page,
+    call_openjarvis_coach,
+    generate_habit_advice,
+    generate_habit_levelup_suggestion,
+    generate_health_insight,
+    generate_lapse_solution,
+    generate_monthly_review,
+    generate_smart_day_plan,
+    generate_workout_progression_advice,
+    get_openjarvis_status,
+    process_email_record,
+    run_email_sentinel_cycle,
+    send_web_push_to_all,
+)
+from db import (
+    ensure_vapid_keys,
+    get_active_email_alerts,
+    get_chat_history,
+    get_conn,
+    get_exercise_progression,
+    get_finance_snapshot,
+    get_habit_detail,
+    get_practice_progression,
+    get_progress,
+    get_schedule_range,
+    get_sentinel_config_raw,
+    get_sentinel_state,
+    get_today_snapshot,
+    infer_habit_log_category,
+    init_db,
+    save_chat_message,
+    search_lapse_lessons,
+)
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+APP_PASSWORD = os.environ.get("LIFEREBUILD_PASSWORD", "SMiLing1024")
+SESSION_SECRET = hashlib.sha256(f"liferebuild:{APP_PASSWORD}:gate".encode("utf-8")).digest()
+COOKIE_NAME = "lr_session"
+
+
+def _make_session_token() -> str:
+    exp = int(time.time()) + 60 * 60 * 24 * 30
+    nonce = secrets.token_hex(8)
+    payload = f"{exp}.{nonce}"
+    sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def _verify_session_token(token: str | None) -> bool:
+    if not token:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    exp_s, nonce, sig = parts
+    try:
+        if int(exp_s) < int(time.time()):
+            return False
+    except ValueError:
+        return False
+    expected = hmac.new(SESSION_SECRET, f"{exp_s}.{nonce}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
+
+
+def validate_date(date_str: str | None) -> str:
+    if not date_str:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        return datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
+    if not DATE_RE.match(date_str):
+        raise HTTPException(status_code=400, detail="Invalid date format; expected YYYY-MM-DD")
+    try:
+        date.fromisoformat(date_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid calendar date") from exc
+    return date_str
+
+
+app = FastAPI(title="LifeRebuild Jarvis OS", version="3.0.0")
+
+
+@app.middleware("http")
+async def auth_gate(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in {"/api/health", "/api/auth/login", "/api/auth/logout", "/api/auth/me"}:
+        token = request.cookies.get(COOKIE_NAME)
+        if not token:
+            auth_hdr = request.headers.get("authorization", "")
+            if auth_hdr.lower().startswith("bearer "):
+                token = auth_hdr[7:].strip()
+        if not _verify_session_token(token):
+            return JSONResponse({"detail": "Authentication required"}, status_code=401)
+    return await call_next(request)
+
+
+_sentinel_task: asyncio.Task[Any] | None = None
+
+
+async def _sentinel_loop() -> None:
+    last_poll = 0.0
+    while True:
+        try:
+            with get_conn() as conn:
+                st = get_sentinel_state(conn)
+            now_mono = time.monotonic()
+            if st["enabled"] and st["ms_graph_connected"] and (now_mono - last_poll >= 900 or last_poll == 0.0):
+                last_poll = now_mono
+                await asyncio.to_thread(run_email_sentinel_cycle)
+        except Exception:
+            pass
+        await asyncio.sleep(60)
+
+
+@app.on_event("startup")
+async def _startup() -> None:
+    global _sentinel_task
+    init_db()
+    if _sentinel_task is None or _sentinel_task.done():
+        _sentinel_task = asyncio.create_task(_sentinel_loop())
+
+
+# ---- Request Models ----
+
+class TaskCreate(BaseModel):
+    date: str | None = None
+    title: str = Field(min_length=1, max_length=140)
+    scheduled_time: str = Field(default="", max_length=16)
+    duration_min: int = Field(default=30, ge=5, le=480)
+    category: Literal["focus", "fitness", "nutrition", "wellness", "personal"] = "focus"
+    importance: int = Field(default=5, ge=1, le=10)
+    deadline_date: str = Field(default="", max_length=10)
+    progress_pct: int = Field(default=0, ge=0, le=100)
+
+
+class TaskUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=140)
+    scheduled_time: str | None = Field(default=None, max_length=16)
+    duration_min: int | None = Field(default=None, ge=5, le=480)
+    category: Literal["focus", "fitness", "nutrition", "wellness", "personal"] | None = None
+    completed: bool | None = None
+    importance: int | None = Field(default=None, ge=1, le=10)
+    deadline_date: str | None = Field(default=None, max_length=10)
+    progress_pct: int | None = Field(default=None, ge=0, le=100)
+
+
+class StudyCreate(BaseModel):
+    date: str | None = None
+    subject: str = Field(min_length=1, max_length=100)
+    duration_min: int = Field(ge=1, le=720)
+    focus_rating: int = Field(default=7, ge=1, le=10)
+    notes: str = Field(default="", max_length=240)
+
+
+class PracticeSkillCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    metric_unit: str = Field(default="score", max_length=24)
+    target_label: str = Field(default="", max_length=60)
+
+
+class PracticeLogCreate(BaseModel):
+    date: str | None = None
+    skill_name: str = Field(min_length=1, max_length=60)
+    duration_min: int = Field(ge=1, le=720)
+    metric_value: float = Field(ge=0, le=100000)
+    metric_unit: str = Field(default="score", max_length=24)
+    notes: str = Field(default="", max_length=240)
+
+
+class TaskReorder(BaseModel):
+    date: str | None = None
+    task_ids: list[int] = Field(min_length=1, max_length=200)
+
+
+LOG_CATEGORY_TYPE = Literal["none", "gym", "nutrition", "sleep", "mood", "study", "practice", "finance"]
+
+
+class HabitCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    target_label: str = Field(default="Daily", max_length=32)
+    routine_period: Literal["morning", "afternoon", "evening"] = "morning"
+    icon: str = Field(default="check", max_length=24)
+    color: Literal["sage", "teal", "amber", "slate"] = "sage"
+    recurrence: str = Field(default="daily", max_length=40)
+    scheduled_time: str = Field(default="", max_length=16)
+    bare_minimum: str = Field(default="", max_length=120)
+    difficulty_tier: int = Field(default=1, ge=1, le=5)
+    difficulty_tiers: list[str] = Field(default_factory=list, max_length=5)
+    log_category: LOG_CATEGORY_TYPE | None = None
+
+
+class HabitUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=80)
+    target_label: str | None = Field(default=None, max_length=32)
+    routine_period: Literal["morning", "afternoon", "evening"] | None = None
+    recurrence: str | None = Field(default=None, max_length=40)
+    scheduled_time: str | None = Field(default=None, max_length=16)
+    bare_minimum: str | None = Field(default=None, max_length=120)
+    difficulty_tier: int | None = Field(default=None, ge=1, le=5)
+    difficulty_tiers: list[str] | None = Field(default=None, max_length=5)
+    log_category: LOG_CATEGORY_TYPE | None = None
+
+
+class HabitToggle(BaseModel):
+    date: str | None = None
+    completed: bool | None = None
+    mode: Literal["full", "bare_minimum"] | None = None
+
+
+class RoutineComplete(BaseModel):
+    date: str | None = None
+    period: Literal["morning", "afternoon", "evening"]
+    completed: bool = True
+    mode: Literal["full", "bare_minimum"] | None = None
+
+
+class LowEnergyUpdate(BaseModel):
+    enabled: bool
+    date: str | None = None
+
+
+class RestModeUpdate(BaseModel):
+    active: bool
+    days: int = Field(default=3, ge=1, le=30)
+    strategy: Literal["freeze", "gradual_reset"] = "freeze"
+    date: str | None = None
+
+
+class WorkoutCreate(BaseModel):
+    date: str | None = None
+    exercise: str = Field(min_length=1, max_length=80)
+    sets: int = Field(ge=1, le=50)
+    reps: int = Field(ge=1, le=500)
+    weight_kg: float = Field(ge=0, le=1000)
+    notes: str = Field(default="", max_length=160)
+
+
+class TemplateExerciseItem(BaseModel):
+    exercise: str = Field(min_length=1, max_length=80)
+    sets: int = Field(ge=1, le=50)
+    reps: int = Field(ge=1, le=500)
+    weight_kg: float = Field(ge=0, le=1000)
+    notes: str = Field(default="", max_length=160)
+
+
+class TemplateApply(BaseModel):
+    date: str | None = None
+    exercises: list[TemplateExerciseItem] | None = None
+
+
+class TemplateUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=80)
+    exercises: list[TemplateExerciseItem] = Field(min_length=1, max_length=40)
+
+
+class BulkWorkoutCreate(BaseModel):
+    date: str | None = None
+    split_name: str = Field(default="", max_length=80)
+    exercises: list[TemplateExerciseItem] = Field(min_length=1, max_length=40)
+
+
+class NutritionCreate(BaseModel):
+    date: str | None = None
+    name: str = Field(min_length=1, max_length=80)
+    meal: Literal["breakfast", "lunch", "dinner", "snack"] = "snack"
+    calories: int = Field(ge=0, le=8000)
+    protein_g: float = Field(default=0, ge=0, le=500)
+    carbs_g: float = Field(default=0, ge=0, le=1000)
+    fat_g: float = Field(default=0, ge=0, le=500)
+
+
+class WaterCreate(BaseModel):
+    date: str | None = None
+    amount_ml: int = Field(ge=10, le=10000)
+
+
+class CheckinUpdate(BaseModel):
+    date: str | None = None
+    mood: int = Field(ge=1, le=10)
+    energy: int = Field(ge=1, le=10)
+    sleep_hours: float = Field(ge=0, le=16)
+    sleep_quality: int = Field(ge=1, le=10)
+    journal: str = Field(default="", max_length=2000)
+
+
+class GoalCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    category: Literal["fitness", "wellness", "learning", "career", "personal"] = "personal"
+    timeframe: Literal["weekly", "monthly", "quarterly"] = "monthly"
+    due_date: str = Field(default="", max_length=10)
+    notes: str = Field(default="", max_length=500)
+    steps: list[str] = Field(default_factory=list, max_length=20)
+
+
+class GoalStepCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+
+
+class GoalStepUpdate(BaseModel):
+    completed: bool | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=140)
+
+
+class GoalsSettingsUpdate(BaseModel):
+    calorie_goal: int | None = Field(default=None, ge=800, le=8000)
+    protein_goal: int | None = Field(default=None, ge=20, le=500)
+    carbs_goal: int | None = Field(default=None, ge=20, le=1000)
+    fat_goal: int | None = Field(default=None, ge=10, le=400)
+    water_goal_ml: int | None = Field(default=None, ge=500, le=10000)
+    workout_goal_volume: int | None = Field(default=None, ge=500, le=50000)
+
+
+class ChatRequest(BaseModel):
+    date: str | None = None
+    message: str = Field(min_length=1, max_length=1200)
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=200)
+
+
+class SmartPlanRequest(BaseModel):
+    date: str | None = None
+    apply_schedule: bool = True
+
+
+class HealthInsightRequest(BaseModel):
+    date: str | None = None
+
+
+class AnalyzePageRequest(BaseModel):
+    date: str | None = None
+    url: str = Field(default="", max_length=1000)
+    text: str = Field(default="", max_length=20000)
+    question: str = Field(default="", max_length=500)
+
+
+# ---- Auth Routes ----
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict[str, Any]:
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            token = auth_hdr[7:].strip()
+    return {"authenticated": _verify_session_token(token)}
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest) -> JSONResponse:
+    if not hmac.compare_digest(payload.password.strip().encode("utf-8"), APP_PASSWORD.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="密碼錯誤，請再試一次")
+    token = _make_session_token()
+    resp = JSONResponse({"ok": True, "authenticated": True, "token": token})
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout() -> JSONResponse:
+    resp = JSONResponse({"ok": True, "authenticated": False})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
+# ---- Core Routes ----
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "openjarvis": get_openjarvis_status()}
+
+
+# ---- Proactive Jarvis Assistant Routes ----
+
+@app.post("/api/smart-plan")
+async def smart_plan(payload: SmartPlanRequest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    try:
+        plan = await asyncio.to_thread(generate_smart_day_plan, ds, payload.apply_schedule)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "plan": plan, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/health-insight")
+async def health_insight(payload: HealthInsightRequest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    try:
+        insight = await asyncio.to_thread(generate_health_insight, ds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "insight": insight, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/analyze-page")
+async def analyze_page(payload: AnalyzePageRequest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    try:
+        result = await asyncio.to_thread(
+            analyze_reading_page, ds, payload.url, payload.text, payload.question
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"無法分析內容: {exc}") from exc
+    return {"ok": True, "analysis": result, "today": get_today_snapshot(ds)}
+
+
+@app.delete("/api/reading-notes/{note_id}")
+def delete_reading_note(note_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM reading_notes WHERE id = ?", (note_id,))
+    return get_today_snapshot(ds)
+
+
+@app.get("/api/today")
+def today_view(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    return get_today_snapshot(ds)
+
+
+@app.get("/api/schedule")
+def schedule_view(
+    start: str = Query(...),
+    end: str = Query(...),
+) -> dict[str, Any]:
+    s = validate_date(start)
+    e = validate_date(end)
+    return get_schedule_range(s, e)
+
+
+@app.get("/api/progress")
+def progress_view(
+    range_key: Literal["7d", "30d"] = Query(default="7d", alias="range"),
+    end_date: str | None = Query(default=None),
+) -> dict[str, Any]:
+    ds = validate_date(end_date)
+    return get_progress(range_key, ds)
+
+
+@app.patch("/api/goals")
+def update_goals_settings(payload: GoalsSettingsUpdate) -> dict[str, Any]:
+    updates = payload.model_dump(exclude_none=True)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No goal fields provided")
+    with get_conn() as conn:
+        for k, v in updates.items():
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, str(int(v))),
+            )
+    return {"ok": True, "updated": updates}
+
+
+# ---- Tasks & Reordering ----
+
+@app.post("/api/tasks")
+def create_task(payload: TaskCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    dl = validate_date(payload.deadline_date) if payload.deadline_date.strip() else ""
+    prog = 100 if payload.progress_pct >= 100 else payload.progress_pct
+    done = 1 if prog >= 100 else 0
+    with get_conn() as conn:
+        max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (ds,)).fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO tasks (date, title, scheduled_time, duration_min, category, importance, deadline_date, progress_pct, sort_order, completed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ds, payload.title.strip(), payload.scheduled_time.strip(), payload.duration_min, payload.category, payload.importance, dl, prog, max_order + 1, done),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/tasks/reorder")
+def reorder_tasks(payload: TaskReorder) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        for idx, tid in enumerate(payload.task_ids, start=1):
+            conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ? AND date = ?", (idx, int(tid), ds))
+    return get_today_snapshot(ds)
+
+
+@app.patch("/api/tasks/{task_id}")
+def update_task(
+    task_id: int,
+    payload: TaskUpdate,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        fields: list[str] = []
+        values: list[Any] = []
+        if payload.title is not None:
+            fields.append("title = ?")
+            values.append(payload.title.strip())
+        if payload.scheduled_time is not None:
+            fields.append("scheduled_time = ?")
+            values.append(payload.scheduled_time.strip())
+        if payload.duration_min is not None:
+            fields.append("duration_min = ?")
+            values.append(int(payload.duration_min))
+        if payload.category is not None:
+            fields.append("category = ?")
+            values.append(payload.category)
+        if payload.importance is not None:
+            fields.append("importance = ?")
+            values.append(int(payload.importance))
+        if payload.deadline_date is not None:
+            dl = validate_date(payload.deadline_date) if payload.deadline_date.strip() else ""
+            fields.append("deadline_date = ?")
+            values.append(dl)
+        if payload.progress_pct is not None:
+            prog = max(0, min(100, int(payload.progress_pct)))
+            fields.append("progress_pct = ?")
+            values.append(prog)
+            if payload.completed is None:
+                fields.append("completed = ?")
+                values.append(1 if prog >= 100 else 0)
+        if payload.completed is not None:
+            fields.append("completed = ?")
+            values.append(1 if payload.completed else 0)
+            if payload.progress_pct is None and payload.completed:
+                fields.append("progress_pct = ?")
+                values.append(100)
+        if fields:
+            values.append(task_id)
+            conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+# ---- Routines & Habits ----
+
+def _normalize_recurrence(value: str | None) -> str:
+    if not value:
+        return "daily"
+    raw = value.strip().lower()
+    if raw in ("daily", "everyday", "all"):
+        return "daily"
+    valid = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+    days = [d.strip()[:3] for d in raw.split(",") if d.strip()[:3] in valid]
+    seen: list[str] = []
+    for d in days:
+        if d not in seen:
+            seen.append(d)
+    return ",".join(seen) if seen else "daily"
+
+
+@app.put("/api/settings/low-energy")
+def update_low_energy(payload: LowEnergyUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('low_energy_mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("1" if payload.enabled else "0",),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.put("/api/settings/rest-mode")
+def update_rest_mode(payload: RestModeUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        if payload.active:
+            end_ds = (date.fromisoformat(ds) + timedelta(days=payload.days - 1)).isoformat()
+            pairs = (
+                ("rest_mode_active", "1"),
+                ("rest_mode_strategy", payload.strategy),
+                ("rest_mode_start", ds),
+                ("rest_mode_end", end_ds),
+                ("rest_mode_days", str(payload.days)),
+                ("rest_gradual_applied", ""),
+            )
+        else:
+            pairs = (
+                ("rest_mode_active", "0"),
+                ("rest_mode_strategy", payload.strategy),
+            )
+            if payload.strategy == "gradual_reset":
+                conn.execute("UPDATE habits SET difficulty_tier = 1 WHERE active = 1")
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('low_energy_mode', '1') ON CONFLICT(key) DO UPDATE SET value = '1'"
+                )
+        for k, v in pairs:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, v),
+            )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/habits")
+def create_habit(payload: HabitCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    rec = _normalize_recurrence(payload.recurrence)
+    tiers = [t.strip()[:80] for t in payload.difficulty_tiers if t.strip()][:5]
+    tier_num = min(payload.difficulty_tier, len(tiers)) if tiers else payload.difficulty_tier
+    log_cat = payload.log_category if payload.log_category is not None else infer_habit_log_category(payload.title)
+    with get_conn() as conn:
+        max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM habits").fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO habits (title, icon, color, target_label, routine_period, recurrence, scheduled_time, bare_minimum, difficulty_tier, difficulty_tiers_json, log_category, sort_order)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                payload.title.strip(),
+                payload.icon.strip(),
+                payload.color,
+                payload.target_label.strip(),
+                payload.routine_period,
+                rec,
+                payload.scheduled_time.strip(),
+                payload.bare_minimum.strip(),
+                tier_num,
+                json.dumps(tiers, ensure_ascii=False),
+                log_cat,
+                max_order + 1,
+            ),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.patch("/api/habits/{habit_id}")
+def update_habit(habit_id: int, payload: HabitUpdate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM habits WHERE id = ? AND active = 1", (habit_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Habit not found")
+        title = payload.title.strip() if payload.title is not None else row["title"]
+        target_label = payload.target_label.strip() if payload.target_label is not None else row["target_label"]
+        routine_period = payload.routine_period if payload.routine_period is not None else row["routine_period"]
+        recurrence = _normalize_recurrence(payload.recurrence) if payload.recurrence is not None else (row["recurrence"] or "daily")
+        scheduled_time = payload.scheduled_time.strip() if payload.scheduled_time is not None else (row["scheduled_time"] or "")
+        bare_minimum = payload.bare_minimum.strip() if payload.bare_minimum is not None else (row["bare_minimum"] or "")
+        log_cat = payload.log_category if payload.log_category is not None else (row["log_category"] or "none")
+        if payload.difficulty_tiers is not None:
+            tiers = [t.strip()[:80] for t in payload.difficulty_tiers if t.strip()][:5]
+            tiers_json = json.dumps(tiers, ensure_ascii=False)
+        else:
+            tiers_json = row["difficulty_tiers_json"] or "[]"
+            try:
+                tiers = json.loads(tiers_json)
+            except json.JSONDecodeError:
+                tiers = []
+        tier_num = payload.difficulty_tier if payload.difficulty_tier is not None else int(row["difficulty_tier"] or 1)
+        if tiers:
+            tier_num = max(1, min(tier_num, len(tiers)))
+        conn.execute(
+            """
+            UPDATE habits
+            SET title = ?, target_label = ?, routine_period = ?, recurrence = ?, scheduled_time = ?, bare_minimum = ?,
+                difficulty_tier = ?, difficulty_tiers_json = ?, log_category = ?
+            WHERE id = ?
+            """,
+            (title, target_label, routine_period, recurrence, scheduled_time, bare_minimum, tier_num, tiers_json, log_cat, habit_id),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/habits/routine-complete")
+def complete_routine(payload: RoutineComplete) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
+        low_on = bool(low_row and str(low_row["value"]) == "1")
+        mode = payload.mode or ("bare_minimum" if low_on else "full")
+        hrows = conn.execute(
+            "SELECT id FROM habits WHERE active = 1 AND routine_period = ?", (payload.period,)
+        ).fetchall()
+        for hr in hrows:
+            if payload.completed:
+                conn.execute(
+                    """
+                    INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
+                    ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+                    """,
+                    (hr["id"], ds, mode),
+                )
+            else:
+                conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (hr["id"], ds))
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/habits/{habit_id}/toggle")
+def toggle_habit(habit_id: int, payload: HabitToggle) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT id, title, log_category FROM habits WHERE id = ? AND active = 1", (habit_id,)
+        ).fetchone()
+        if exists is None:
+            raise HTTPException(status_code=404, detail="Habit not found")
+        cur_row = conn.execute(
+            "SELECT completed FROM habit_logs WHERE habit_id = ? AND date = ?", (habit_id, ds)
+        ).fetchone()
+        cur_done = bool(cur_row and cur_row["completed"])
+        target = (not cur_done) if payload.completed is None else payload.completed
+        if target:
+            low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
+            low_on = bool(low_row and str(low_row["value"]) == "1")
+            mode = payload.mode or ("bare_minimum" if low_on else "full")
+            conn.execute(
+                """
+                INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
+                ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+                """,
+                (habit_id, ds, mode),
+            )
+        else:
+            conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (habit_id, ds))
+    snap = get_today_snapshot(ds)
+    snap["toggled_habit"] = {
+        "id": habit_id,
+        "title": exists["title"],
+        "completed": bool(target),
+        "log_category": (exists["log_category"] or "none").lower(),
+    }
+    return snap
+
+
+@app.delete("/api/habits/{habit_id}")
+def delete_habit(habit_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM habits WHERE id = ?", (habit_id,))
+    return get_today_snapshot(ds)
+
+
+@app.get("/api/habits/{habit_id}/detail")
+def habit_detail(habit_id: int, end_date: str | None = Query(default=None)) -> dict[str, Any]:
+    ds = validate_date(end_date)
+    detail = get_habit_detail(habit_id, ds, 30)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Habit not found")
+    return detail
+
+
+@app.post("/api/habits/{habit_id}/advice")
+async def habit_advice(habit_id: int, end_date: str | None = Query(default=None)) -> dict[str, Any]:
+    ds = validate_date(end_date)
+    try:
+        advice = await asyncio.to_thread(generate_habit_advice, habit_id, ds)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, **advice}
+
+
+@app.post("/api/habits/{habit_id}/level-up-suggest")
+async def habit_level_up_suggest(habit_id: int, end_date: str | None = Query(default=None)) -> dict[str, Any]:
+    ds = validate_date(end_date)
+    try:
+        suggestion = await asyncio.to_thread(generate_habit_levelup_suggestion, habit_id, ds)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, **suggestion}
+
+
+@app.post("/api/monthly-review")
+async def monthly_review_generate(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    try:
+        review = await asyncio.to_thread(generate_monthly_review, ds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "monthly_review": review, "today": get_today_snapshot(ds)}
+
+
+# ---- 14-Day Lapse Reflection & Experience Vault ----
+
+class LapseLessonCreate(BaseModel):
+    target_name: str = Field(min_length=1, max_length=120)
+    target_type: str = Field(default="habit", max_length=24)
+    habit_id: int | None = None
+    days_lapsed: int = Field(default=14, ge=0, le=3650)
+    reason: str = Field(min_length=1, max_length=1000)
+    date: str | None = None
+
+
+@app.get("/api/lessons")
+def list_lessons(q: str = Query(default="")) -> dict[str, Any]:
+    with get_conn() as conn:
+        lessons = search_lapse_lessons(conn, q)
+    return {"lessons": lessons}
+
+
+@app.post("/api/lessons")
+async def create_lesson(payload: LapseLessonCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    lesson = await asyncio.to_thread(
+        generate_lapse_solution,
+        payload.target_name,
+        payload.target_type,
+        payload.habit_id,
+        payload.days_lapsed,
+        payload.reason,
+        ds,
+    )
+    return {"ok": True, "lesson": lesson, "today": get_today_snapshot(ds)}
+
+
+@app.delete("/api/lessons/{lesson_id}")
+def delete_lesson(lesson_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM lapse_lessons WHERE id = ?", (lesson_id,))
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+# ---- Personal Finance (Income, Savings & Expenses + Custom Categories) ----
+
+COLOR_HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+class FinanceCategoryCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    kind: Literal["expense", "income"] = "expense"
+    color: str = Field(default="#7A98B3", max_length=16)
+
+
+class FinanceTxCreate(BaseModel):
+    date: str | None = None
+    tx_type: Literal["income", "expense", "savings"] = "expense"
+    category_id: int | None = None
+    amount: float = Field(gt=0, le=100000000)
+    note: str = Field(default="", max_length=200)
+
+
+class FinanceTxUpdate(BaseModel):
+    date: str | None = None
+    tx_type: Literal["income", "expense", "savings"] | None = None
+    category_id: int | None = None
+    amount: float | None = Field(default=None, gt=0, le=100000000)
+    note: str | None = Field(default=None, max_length=200)
+
+
+def _resolve_fin_cat(conn: Any, tx_type: str, category_id: int | None) -> tuple[int | None, str, str]:
+    if tx_type == "savings":
+        return None, "Savings Transfer", "#5E8B7E"
+    if category_id is not None:
+        row = conn.execute(
+            "SELECT id, name, color FROM finance_categories WHERE id = ?", (category_id,)
+        ).fetchone()
+        if row:
+            return int(row["id"]), row["name"], row["color"]
+    kind = "income" if tx_type == "income" else "expense"
+    fallback = conn.execute(
+        "SELECT id, name, color FROM finance_categories WHERE kind = ? ORDER BY is_default DESC, id ASC LIMIT 1",
+        (kind,),
+    ).fetchone()
+    if fallback:
+        return int(fallback["id"]), fallback["name"], fallback["color"]
+    return None, ("Income" if tx_type == "income" else "Expense"), "#7A98B3"
+
+
+@app.get("/api/finance")
+def finance_get(
+    date_param: str | None = Query(default=None, alias="date"),
+    month: str | None = Query(default=None),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    m_key = month if (month and re.match(r"^\d{4}-\d{2}$", month)) else None
+    with get_conn() as conn:
+        return get_finance_snapshot(conn, ds, m_key)
+
+
+@app.post("/api/finance/categories")
+def finance_create_category(
+    payload: FinanceCategoryCreate,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    color = payload.color.strip()
+    if not COLOR_HEX_RE.match(color):
+        color = "#7A98B3"
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO finance_categories (name, kind, color, is_default) VALUES (?, ?, ?, 0)",
+            (payload.name.strip(), payload.kind, color),
+        )
+        row = dict(conn.execute("SELECT * FROM finance_categories WHERE id = ?", (cur.lastrowid,)).fetchone())
+        fin = get_finance_snapshot(conn, ds)
+    return {"ok": True, "category": row, "finance": fin, "today": get_today_snapshot(ds)}
+
+
+@app.delete("/api/finance/categories/{cat_id}")
+def finance_delete_category(
+    cat_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM finance_categories WHERE id = ?", (cat_id,))
+        fin = get_finance_snapshot(conn, ds)
+    return {"ok": True, "finance": fin, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/finance/transactions")
+def finance_create_tx(payload: FinanceTxCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        cid, cname, ccolor = _resolve_fin_cat(conn, payload.tx_type, payload.category_id)
+        cur = conn.execute(
+            """
+            INSERT INTO finance_transactions (date, tx_type, category_id, category_name, category_color, amount, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ds, payload.tx_type, cid, cname, ccolor, round(float(payload.amount), 2), payload.note.strip()),
+        )
+        tx = dict(conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (cur.lastrowid,)).fetchone())
+        fin = get_finance_snapshot(conn, ds)
+    return {"ok": True, "transaction": tx, "finance": fin, "today": get_today_snapshot(ds)}
+
+
+@app.patch("/api/finance/transactions/{tx_id}")
+def finance_update_tx(
+    tx_id: int,
+    payload: FinanceTxUpdate,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    snap_ds = validate_date(date_param)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (tx_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        tx_date = validate_date(payload.date) if payload.date is not None else row["date"]
+        tx_type = payload.tx_type if payload.tx_type is not None else row["tx_type"]
+        amount = round(float(payload.amount), 2) if payload.amount is not None else float(row["amount"])
+        note = payload.note.strip() if payload.note is not None else (row["note"] or "")
+        cat_arg = payload.category_id if payload.category_id is not None else row["category_id"]
+        if payload.category_id is not None or payload.tx_type is not None:
+            cid, cname, ccolor = _resolve_fin_cat(conn, tx_type, cat_arg)
+        else:
+            cid, cname, ccolor = row["category_id"], row["category_name"], row["category_color"]
+        conn.execute(
+            """
+            UPDATE finance_transactions
+            SET date = ?, tx_type = ?, category_id = ?, category_name = ?, category_color = ?, amount = ?, note = ?
+            WHERE id = ?
+            """,
+            (tx_date, tx_type, cid, cname, ccolor, amount, note, tx_id),
+        )
+        tx = dict(conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (tx_id,)).fetchone())
+        fin = get_finance_snapshot(conn, snap_ds)
+    return {"ok": True, "transaction": tx, "finance": fin, "today": get_today_snapshot(snap_ds)}
+
+
+@app.delete("/api/finance/transactions/{tx_id}")
+def finance_delete_tx(
+    tx_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM finance_transactions WHERE id = ?", (tx_id,))
+        fin = get_finance_snapshot(conn, ds)
+    return {"ok": True, "finance": fin, "today": get_today_snapshot(ds)}
+
+
+# ---- Smart Email Sentinel (MS Graph 15m Poller + OpenJarvis Filter + Native Web Push) ----
+
+class SentinelConfigUpdate(BaseModel):
+    enabled: bool = False
+    ms_graph_access_token: str | None = None
+    ms_graph_refresh_token: str | None = None
+    ms_graph_client_id: str | None = None
+    ms_graph_tenant_id: str | None = None
+    date: str | None = None
+
+
+class PushSubscriptionKeys(BaseModel):
+    p256dh: str = Field(min_length=10, max_length=512)
+    auth: str = Field(min_length=6, max_length=256)
+
+
+class PushSubscribePayload(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+    keys: PushSubscriptionKeys
+    date: str | None = None
+
+
+class PushUnsubscribePayload(BaseModel):
+    endpoint: str = Field(min_length=10, max_length=2000)
+    date: str | None = None
+
+
+class SampleEmailTest(BaseModel):
+    subject: str = Field(min_length=1, max_length=200)
+    sender: str = Field(default="Academic Registry <noreply@university.edu>", max_length=160)
+    body_preview: str = Field(min_length=1, max_length=2000)
+    date: str | None = None
+
+
+@app.get("/api/push/vapid-public-key")
+def push_vapid_public_key() -> dict[str, Any]:
+    with get_conn() as conn:
+        pub, _, _ = ensure_vapid_keys(conn)
+    return {"public_key": pub}
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe(payload: PushSubscribePayload, request: Request) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    ua = (request.headers.get("user-agent") or "")[:200]
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO push_subscriptions (endpoint, p256dh, auth, user_agent)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(endpoint) DO UPDATE SET
+                p256dh = excluded.p256dh,
+                auth = excluded.auth,
+                user_agent = excluded.user_agent
+            """,
+            (payload.endpoint.strip(), payload.keys.p256dh.strip(), payload.keys.auth.strip(), ua),
+        )
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(payload: PushUnsubscribePayload) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (payload.endpoint.strip(),))
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.get("/api/sentinel")
+def sentinel_status() -> dict[str, Any]:
+    with get_conn() as conn:
+        return {
+            "sentinel": get_sentinel_state(conn),
+            "email_alerts": get_active_email_alerts(conn, include_dismissed=True),
+        }
+
+
+@app.put("/api/sentinel/config")
+def sentinel_save_config(payload: SentinelConfigUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('sentinel_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("1" if payload.enabled else "0",),
+        )
+        for key, val in (
+            ("ms_graph_client_id", payload.ms_graph_client_id),
+            ("ms_graph_tenant_id", payload.ms_graph_tenant_id),
+        ):
+            if val is not None:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, val.strip()),
+                )
+        for secret_key, val in (
+            ("ms_graph_access_token", payload.ms_graph_access_token),
+            ("ms_graph_refresh_token", payload.ms_graph_refresh_token),
+        ):
+            if val is not None and val.strip() and not val.strip().startswith("••"):
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (secret_key, val.strip()),
+                )
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/sentinel/scan")
+async def sentinel_scan_now(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    result = await asyncio.to_thread(run_email_sentinel_cycle)
+    return {**result, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/sentinel/evaluate-sample")
+async def sentinel_evaluate_sample(payload: SampleEmailTest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    msg_id = f"sample-{int(time.time() * 1000)}-{secrets.token_hex(3)}"
+    res = await asyncio.to_thread(
+        process_email_record,
+        msg_id,
+        payload.subject.strip(),
+        payload.sender.strip(),
+        ds,
+        payload.body_preview.strip(),
+        ds,
+    )
+    return {"ok": True, **res, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/sentinel/test-push")
+def sentinel_test_push() -> dict[str, Any]:
+    sent, total, msg = send_web_push_to_all(
+        "Jarvis Smart Email Sentinel",
+        "Native Web Push is connected! You will receive lock-screen alerts for grade releases & programme changes.",
+        url="/",
+        tag="jarvis-test-push",
+    )
+    if total == 0:
+        raise HTTPException(status_code=400, detail="No subscribed devices yet. Enable Push Notifications first.")
+    return {"ok": sent > 0, "sent": sent, "total": total, "detail": msg}
+
+
+@app.post("/api/sentinel/alerts/{alert_id}/dismiss")
+def sentinel_dismiss_alert(alert_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("UPDATE email_alerts SET dismissed = 1 WHERE id = ?", (alert_id,))
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/sentinel/alerts/{alert_id}/add-to-plan")
+def sentinel_add_alert_to_plan(alert_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM email_alerts WHERE id = ?", (alert_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        task_title = (row["action_title"] or row["subject"] or "Academic Update")[:140]
+        task_date = row["action_date"] if (row["action_date"] and DATE_RE.match(row["action_date"])) else ds
+        task_time = row["action_time"] or "09:00"
+        max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (task_date,)).fetchone()[0]
+        conn.execute(
+            """
+            INSERT INTO tasks (date, title, scheduled_time, duration_min, category, sort_order, importance, deadline_date, progress_pct)
+            VALUES (?, ?, ?, 45, 'focus', ?, 8, ?, 0)
+            """,
+            (task_date, task_title, task_time, int(max_order) + 1, task_date),
+        )
+        conn.execute("UPDATE email_alerts SET added_to_plan = 1 WHERE id = ?", (alert_id,))
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+# ---- Workouts, Progression & Body Weight ----
+
+class BodyWeightUpdate(BaseModel):
+    date: str | None = None
+    weight_kg: float = Field(ge=25, le=350)
+
+
+@app.get("/api/workouts/progression")
+def workout_progression(exercise: str | None = Query(default=None)) -> dict[str, Any]:
+    return get_exercise_progression(exercise)
+
+
+@app.put("/api/body-weight")
+def upsert_body_weight(payload: BodyWeightUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO body_weight_logs (date, weight_kg, updated_at)
+            VALUES (?, ?, datetime('now'))
+            ON CONFLICT(date) DO UPDATE SET weight_kg = excluded.weight_kg, updated_at = datetime('now')
+            """,
+            (ds, round(payload.weight_kg, 1)),
+        )
+    return {"ok": True, "today": get_today_snapshot(ds), "progression": get_exercise_progression()}
+
+@app.post("/api/workouts")
+def create_workout(payload: WorkoutCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
+            (ds, payload.exercise.strip(), payload.sets, payload.reps, round(payload.weight_kg, 1), payload.notes.strip()),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.put("/api/workouts/templates/{template_id}")
+def update_workout_template(template_id: int, payload: TemplateUpdate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        row = conn.execute("SELECT name FROM workout_templates WHERE id = ?", (template_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Workout template not found")
+        exercises_data = [
+            {
+                "exercise": ex.exercise.strip(),
+                "sets": ex.sets,
+                "reps": ex.reps,
+                "weight_kg": round(ex.weight_kg, 1),
+                "notes": ex.notes.strip(),
+            }
+            for ex in payload.exercises
+        ]
+        new_name = payload.name.strip() if payload.name else row["name"]
+        conn.execute(
+            "UPDATE workout_templates SET name = ?, exercises_json = ? WHERE id = ?",
+            (new_name, json.dumps(exercises_data, ensure_ascii=False), template_id),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/workouts/bulk")
+def create_workouts_bulk(payload: BulkWorkoutCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        for ex in payload.exercises:
+            conn.execute(
+                "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    ds,
+                    ex.exercise.strip(),
+                    ex.sets,
+                    ex.reps,
+                    round(ex.weight_kg, 1),
+                    (ex.notes.strip() or payload.split_name.strip())[:160],
+                ),
+            )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/workouts/templates/{template_id}/apply")
+def apply_workout_template(template_id: int, payload: TemplateApply) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT name, exercises_json FROM workout_templates WHERE id = ?", (template_id,)
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Workout template not found")
+        if payload.exercises:
+            exercises = [
+                {
+                    "exercise": ex.exercise.strip(),
+                    "sets": ex.sets,
+                    "reps": ex.reps,
+                    "weight_kg": round(ex.weight_kg, 1),
+                    "notes": ex.notes.strip(),
+                }
+                for ex in payload.exercises
+            ]
+        else:
+            exercises = json.loads(row["exercises_json"] or "[]")
+        for ex in exercises:
+            conn.execute(
+                "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    ds,
+                    str(ex.get("exercise", "Exercise"))[:80],
+                    int(ex.get("sets", 3)),
+                    int(ex.get("reps", 10)),
+                    round(float(ex.get("weight_kg", 0)), 1),
+                    str(ex.get("notes") or row["name"])[:160],
+                ),
+            )
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/workouts/ai-progression")
+async def workout_ai_progression(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    try:
+        insight = await asyncio.to_thread(generate_workout_progression_advice, ds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"ok": True, "workout_insight": insight, "today": get_today_snapshot(ds)}
+
+
+@app.delete("/api/workouts/{workout_id}")
+def delete_workout(workout_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date FROM workouts WHERE id = ?", (workout_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Workout not found")
+        conn.execute("DELETE FROM workouts WHERE id = ?", (workout_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+# ---- Nutrition & Water ----
+
+@app.post("/api/nutrition")
+def create_nutrition(payload: NutritionCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO nutrition_logs (date, name, meal, calories, protein_g, carbs_g, fat_g) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                ds,
+                payload.name.strip(),
+                payload.meal,
+                payload.calories,
+                round(payload.protein_g, 1),
+                round(payload.carbs_g, 1),
+                round(payload.fat_g, 1),
+            ),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/nutrition/{log_id}")
+def delete_nutrition(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date FROM nutrition_logs WHERE id = ?", (log_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Nutrition log not found")
+        conn.execute("DELETE FROM nutrition_logs WHERE id = ?", (log_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/water")
+def create_water(payload: WaterCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (ds, payload.amount_ml))
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/water/{log_id}")
+def delete_water(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date FROM water_logs WHERE id = ?", (log_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Water log not found")
+        conn.execute("DELETE FROM water_logs WHERE id = ?", (log_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+# ---- Study Sessions & Selectable Practice Progression ----
+
+@app.post("/api/study")
+def create_study_log(payload: StudyCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO study_logs (date, subject, duration_min, focus_rating, notes) VALUES (?, ?, ?, ?, ?)",
+            (ds, payload.subject.strip(), payload.duration_min, payload.focus_rating, payload.notes.strip()),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/study/{study_id}")
+def delete_study_log(study_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date FROM study_logs WHERE id = ?", (study_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Study log not found")
+        conn.execute("DELETE FROM study_logs WHERE id = ?", (study_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+    return get_today_snapshot(ds)
+
+
+@app.get("/api/practice/progression")
+def practice_progression(skill: str | None = Query(default=None)) -> dict[str, Any]:
+    return get_practice_progression(skill)
+
+
+@app.post("/api/practice/skills")
+def create_practice_skill(payload: PracticeSkillCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    name = payload.name.strip()
+    unit = payload.metric_unit.strip() or "score"
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO practice_skills (name, metric_unit, target_label)
+            VALUES (?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET metric_unit = excluded.metric_unit
+            """,
+            (name, unit, payload.target_label.strip()),
+        )
+    return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(name)}
+
+
+@app.post("/api/practice/logs")
+def create_practice_log(payload: PracticeLogCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    sname = payload.skill_name.strip()
+    unit = payload.metric_unit.strip() or "score"
+    with get_conn() as conn:
+        row = conn.execute("SELECT id, name, metric_unit FROM practice_skills WHERE lower(name) = lower(?)", (sname,)).fetchone()
+        if row is None:
+            cur = conn.execute(
+                "INSERT INTO practice_skills (name, metric_unit) VALUES (?, ?)",
+                (sname, unit),
+            )
+            skill_id = int(cur.lastrowid)
+            canonical = sname
+        else:
+            skill_id = int(row["id"])
+            canonical = row["name"]
+            if not payload.metric_unit.strip():
+                unit = row["metric_unit"]
+        conn.execute(
+            """
+            INSERT INTO practice_logs (skill_id, skill_name, date, duration_min, metric_value, metric_unit, notes)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (skill_id, canonical, ds, payload.duration_min, round(float(payload.metric_value), 2), unit, payload.notes.strip()),
+        )
+    return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(canonical)}
+
+
+@app.delete("/api/practice/logs/{log_id}")
+def delete_practice_log(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT date, skill_name FROM practice_logs WHERE id = ?", (log_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Practice log not found")
+        conn.execute("DELETE FROM practice_logs WHERE id = ?", (log_id,))
+        ds = validate_date(date_param) if date_param else row["date"]
+        sname = row["skill_name"]
+    return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(sname)}
+
+
+# ---- Mood, Sleep & Energy Check-ins ----
+
+@app.put("/api/checkin")
+def upsert_checkin(payload: CheckinUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(date) DO UPDATE SET
+                mood = excluded.mood,
+                energy = excluded.energy,
+                sleep_hours = excluded.sleep_hours,
+                sleep_quality = excluded.sleep_quality,
+                journal = excluded.journal,
+                updated_at = datetime('now')
+            """,
+            (ds, payload.mood, payload.energy, round(payload.sleep_hours, 1), payload.sleep_quality, payload.journal.strip()),
+        )
+    return get_today_snapshot(ds)
+
+
+# ---- Long-Term Plans & Goals ----
+
+@app.post("/api/goals-plan")
+def create_goal(payload: GoalCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO goals (title, category, timeframe, due_date, notes) VALUES (?, ?, ?, ?, ?)",
+            (payload.title.strip(), payload.category, payload.timeframe, payload.due_date.strip(), payload.notes.strip()),
+        )
+        gid = int(cur.lastrowid)
+        for i, st in enumerate(payload.steps, start=1):
+            st_clean = st.strip()[:140]
+            if st_clean:
+                conn.execute(
+                    "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
+                    (gid, st_clean, i),
+                )
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/goals-plan/{goal_id}")
+def delete_goal(goal_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("UPDATE goals SET archived = 1 WHERE id = ?", (goal_id,))
+    return get_today_snapshot(ds)
+
+
+@app.post("/api/goals-plan/{goal_id}/steps")
+def add_goal_step(
+    goal_id: int,
+    payload: GoalStepCreate,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM goals WHERE id = ? AND archived = 0", (goal_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Goal not found")
+        max_o = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM goal_steps WHERE goal_id = ?", (goal_id,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
+            (goal_id, payload.title.strip(), max_o + 1),
+        )
+    return get_today_snapshot(ds)
+
+
+@app.patch("/api/goal-steps/{step_id}")
+def update_goal_step(
+    step_id: int,
+    payload: GoalStepUpdate,
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM goal_steps WHERE id = ?", (step_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Step not found")
+        if payload.completed is not None:
+            conn.execute("UPDATE goal_steps SET completed = ? WHERE id = ?", (1 if payload.completed else 0, step_id))
+        if payload.title is not None:
+            conn.execute("UPDATE goal_steps SET title = ? WHERE id = ?", (payload.title.strip(), step_id))
+    return get_today_snapshot(ds)
+
+
+@app.delete("/api/goal-steps/{step_id}")
+def delete_goal_step(step_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM goal_steps WHERE id = ?", (step_id,))
+    return get_today_snapshot(ds)
+
+
+# ---- AI Coach Chat ----
+
+@app.get("/api/chat")
+def list_chat(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    return {"date": ds, "messages": get_chat_history(ds)}
+
+
+@app.post("/api/chat")
+async def send_chat(payload: ChatRequest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    user_text = payload.message.strip()
+    user_msg = save_chat_message(ds, "user", user_text, [])
+
+    try:
+        reply, applied = await asyncio.to_thread(call_openjarvis_coach, user_text, ds)
+    except RuntimeError as exc:
+        err_text = f"Sorry, OpenJarvis returned an error: {exc}"
+        assistant_msg = save_chat_message(ds, "assistant", err_text, [])
+        return {
+            "ok": False,
+            "user_message": user_msg,
+            "assistant_message": assistant_msg,
+            "today": get_today_snapshot(ds),
+        }
+
+    assistant_msg = save_chat_message(ds, "assistant", reply, applied)
+    return {
+        "ok": True,
+        "user_message": user_msg,
+        "assistant_message": assistant_msg,
+        "today": get_today_snapshot(ds),
+    }
+
+
+@app.delete("/api/chat")
+def clear_chat(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM chat_messages WHERE date = ?", (ds,))
+    return {"ok": True, "date": ds}
+
+
+# Static frontend
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/sw.js")
+def serve_sw() -> FileResponse:
+    return FileResponse(
+        STATIC_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/manifest.json")
+def serve_manifest() -> FileResponse:
+    return FileResponse(STATIC_DIR / "manifest.json", media_type="application/manifest+json")
+
+
+@app.get("/download/jarvis-app.zip")
+def download_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-app.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-app.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
