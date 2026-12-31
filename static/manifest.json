@@ -1,0 +1,17 @@
+{
+  "name": "Jarvis Life OS",
+  "short_name": "Jarvis OS",
+  "description": "Minimalist dark-mode personal life OS with Smart Email Sentinel and native iPad Web Push alerts.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0C0E",
+  "theme_color": "#0B0C0E",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
