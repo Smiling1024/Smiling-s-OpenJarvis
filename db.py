@@ -330,12 +330,7 @@ def _ddl_for_backend(sqlite_ddl: str) -> str:
 
 
 def init_db(today_str: str | None = None) -> None:
-    """Create schema, run safe migrations, and seed realistic starter data if empty."""
-    if not USE_POSTGRES and not DB_PATH.exists():
-        legacy = BASE_DIR / "liferebuild.db"
-        if legacy.exists():
-            shutil.copy2(legacy, DB_PATH)
-
+    """Create schema and run safe migrations without auto-seeding dummy user records."""
     ts = today_str or date.today().isoformat()
     with get_conn() as conn:
         conn.executescript(
@@ -726,59 +721,19 @@ def init_db(today_str: str | None = None) -> None:
             ("vapid_public_key", ""),
             ("vapid_private_key", ""),
             ("vapid_subject", "mailto:jarvis@liferebuild.local"),
+            ("sync_version", str(int(time.time() * 1000))),
         ):
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
         ensure_vapid_keys(conn)
 
-        # Seed base demo data if habits table is empty
-        habit_count = conn.execute("SELECT COUNT(*) FROM habits").fetchone()[0]
-        if habit_count == 0:
-            _seed_core_data(conn, ts)
-        else:
-            # Map existing habits from v1 into sensible routine periods if still all morning
-            periods = {r["routine_period"] for r in conn.execute("SELECT DISTINCT routine_period FROM habits WHERE active = 1").fetchall()}
-            if periods == {"morning"}:
-                conn.execute("UPDATE habits SET routine_period = 'afternoon' WHERE lower(title) LIKE '%strength%' OR lower(title) LIKE '%water%' OR lower(title) LIKE '%workout%'")
-                conn.execute("UPDATE habits SET routine_period = 'evening' WHERE lower(title) LIKE '%read%' OR lower(title) LIKE '%screen%' OR lower(title) LIKE '%journal%' OR lower(title) LIKE '%bed%'")
-                # Assign explicit sort order on existing tasks if all 0
-                conn.execute(
-                    """
-                    UPDATE tasks SET sort_order = id
-                    WHERE sort_order = 0
-                    """
-                )
+        # Backfill defaults on any user-created routines if needed (never auto-seed dummy records)
         _backfill_habit_defaults(conn)
 
-        # Seed workout split templates independently if empty
+        # Structural workout split templates (empty of logged history) & default finance categories
         tpl_count = conn.execute("SELECT COUNT(*) FROM workout_templates").fetchone()[0]
         if tpl_count == 0:
             _seed_workout_templates(conn)
 
-        # Seed wellbeing check-in history independently if empty
-        ci_count = conn.execute("SELECT COUNT(*) FROM checkins").fetchone()[0]
-        if ci_count == 0:
-            _seed_checkins(conn, ts)
-
-        # Seed long-term goals independently if empty
-        goal_count = conn.execute("SELECT COUNT(*) FROM goals").fetchone()[0]
-        if goal_count == 0:
-            _seed_goals(conn, ts)
-
-        # Seed body weight history independently if empty
-        bw_count = conn.execute("SELECT COUNT(*) FROM body_weight_logs").fetchone()[0]
-        if bw_count == 0:
-            ref = date.fromisoformat(ts)
-            weights = [73.4, 73.2, 73.1, 73.3, 72.9, 72.8, 72.7, 72.8, 72.5, 72.4, 72.3, 72.2]
-            for idx, w in enumerate(weights):
-                d = (ref - timedelta(days=(len(weights) - 1 - idx) * 2)).isoformat()
-                conn.execute("INSERT OR IGNORE INTO body_weight_logs (date, weight_kg) VALUES (?, ?)", (d, w))
-
-        # Seed practice skills & sample study/practice history independently if empty
-        sk_count = conn.execute("SELECT COUNT(*) FROM practice_skills").fetchone()[0]
-        if sk_count == 0:
-            _seed_study_practice(conn, ts)
-
-        # Seed default finance categories if empty
         fc_count = conn.execute("SELECT COUNT(*) FROM finance_categories").fetchone()[0]
         if fc_count == 0:
             _seed_finance_defaults(conn)
@@ -2263,6 +2218,7 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             "email_alerts": get_active_email_alerts(conn),
             "watched_sites": get_watched_sites(conn),
             "latest_companion": get_latest_companion_capture(conn),
+            "sync_version": get_sync_version(conn),
         }
 
 
@@ -3750,6 +3706,81 @@ def update_webauthn_sign_count(conn: sqlite3.Connection, credential_id: str, sig
 
 def delete_webauthn_credential(conn: sqlite3.Connection, cred_row_id: int) -> None:
     conn.execute("DELETE FROM webauthn_credentials WHERE id = ?", (int(cred_row_id),))
+
+
+# ---- Cross-Device Real-Time Sync & Clean-Slate Wipe ----
+
+def get_sync_version(conn: Any) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = 'sync_version'").fetchone()
+    if row and row["value"]:
+        return str(row["value"])
+    ver = str(int(time.time() * 1000))
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('sync_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (ver,),
+    )
+    return ver
+
+
+def bump_sync_version(conn: Any) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key = 'sync_version'").fetchone()
+    prev = int(row["value"]) if (row and str(row["value"]).isdigit()) else 0
+    ver = str(max(int(time.time() * 1000), prev + 1))
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('sync_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (ver,),
+    )
+    return ver
+
+
+def wipe_all_user_data(conn: Any) -> str:
+    """Clear all user/sample records across all tracker, plan, health, finance, and chat tables cleanly."""
+    tables = (
+        "habit_logs",
+        "habits",
+        "tasks",
+        "workouts",
+        "workout_insights",
+        "body_weight_logs",
+        "nutrition_logs",
+        "water_logs",
+        "checkins",
+        "goal_steps",
+        "goals",
+        "chat_messages",
+        "daily_briefings",
+        "health_insights",
+        "reading_notes",
+        "study_logs",
+        "practice_logs",
+        "practice_skills",
+        "monthly_reviews",
+        "monthly_benchmarks",
+        "lapse_lessons",
+        "finance_transactions",
+        "email_alerts",
+        "seen_emails",
+        "watched_sites",
+        "companion_captures",
+    )
+    for tbl in tables:
+        conn.execute(f"DELETE FROM {tbl}")
+    conn.execute("DELETE FROM finance_categories WHERE is_default = 0")
+    for k, v in (
+        ("low_energy_mode", "0"),
+        ("rest_mode_active", "0"),
+        ("rest_mode_start", ""),
+        ("rest_mode_end", ""),
+        ("rest_gradual_applied", ""),
+        ("sentinel_last_run", ""),
+        ("watcher_last_run", ""),
+    ):
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (k, v),
+        )
+    return bump_sync_version(conn)
+
 
 
 

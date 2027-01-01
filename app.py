@@ -46,6 +46,7 @@ from coach import (
     send_web_push_to_all,
 )
 from db import (
+    bump_sync_version,
     compute_live_monthly_scorecard,
     delete_webauthn_credential,
     ensure_vapid_keys,
@@ -62,6 +63,7 @@ from db import (
     get_schedule_range,
     get_sentinel_config_raw,
     get_sentinel_state,
+    get_sync_version,
     get_today_snapshot as _raw_get_today_snapshot,
     get_watched_sites,
     get_webauthn_credential,
@@ -73,6 +75,7 @@ from db import (
     save_webauthn_credential,
     search_lapse_lessons,
     update_webauthn_sign_count,
+    wipe_all_user_data,
 )
 
 _PACE_GRADE_SCORES = {
@@ -247,7 +250,21 @@ async def auth_gate(request: Request, call_next):
                 token = auth_hdr[7:].strip()
         if not _verify_session_token(token):
             return JSONResponse({"detail": "Authentication required"}, status_code=401)
-    return await call_next(request)
+
+    response = await call_next(request)
+    if (
+        path.startswith("/api/")
+        and not path.startswith("/api/auth/")
+        and request.method in ("POST", "PUT", "PATCH", "DELETE")
+        and response.status_code < 400
+    ):
+        try:
+            with get_conn() as conn:
+                ver = bump_sync_version(conn)
+            response.headers["X-Sync-Version"] = ver
+        except Exception:
+            pass
+    return response
 
 
 _sentinel_task: asyncio.Task[Any] | None = None
@@ -264,12 +281,20 @@ async def _sentinel_loop() -> None:
                     conn.execute("SELECT 1 FROM watched_sites WHERE enabled = 1 LIMIT 1").fetchone()
                 )
             now_mono = time.monotonic()
+            changed = False
             if st["enabled"] and st["ms_graph_connected"] and (now_mono - last_email_poll >= 900 or last_email_poll == 0.0):
                 last_email_poll = now_mono
-                await asyncio.to_thread(run_email_sentinel_cycle)
+                res = await asyncio.to_thread(run_email_sentinel_cycle)
+                if isinstance(res, dict) and (res.get("alerts_created") or res.get("created")):
+                    changed = True
             if has_watched and (now_mono - last_web_poll >= 7200 or last_web_poll == 0.0):
                 last_web_poll = now_mono
-                await asyncio.to_thread(run_web_watcher_cycle)
+                res = await asyncio.to_thread(run_web_watcher_cycle)
+                if isinstance(res, dict) and res.get("changed"):
+                    changed = True
+            if changed:
+                with get_conn() as conn:
+                    bump_sync_version(conn)
         except Exception:
             pass
         await asyncio.sleep(60)
@@ -886,6 +911,21 @@ def health_ping() -> dict[str, str]:
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "openjarvis": get_openjarvis_status()}
+
+
+@app.get("/api/sync-version")
+def sync_version() -> dict[str, str]:
+    with get_conn() as conn:
+        ver = get_sync_version(conn)
+    return {"version": ver}
+
+
+@app.post("/api/admin/wipe-data")
+def admin_wipe_data(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        ver = wipe_all_user_data(conn)
+    return {"ok": True, "version": ver, "today": get_today_snapshot(ds)}
 
 
 # ---- Proactive Jarvis Assistant Routes ----
