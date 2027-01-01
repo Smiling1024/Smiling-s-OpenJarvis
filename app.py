@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -46,6 +47,7 @@ from coach import (
 )
 from db import (
     compute_live_monthly_scorecard,
+    delete_webauthn_credential,
     ensure_vapid_keys,
     get_active_email_alerts,
     get_chat_history,
@@ -62,11 +64,15 @@ from db import (
     get_sentinel_state,
     get_today_snapshot as _raw_get_today_snapshot,
     get_watched_sites,
+    get_webauthn_credential,
     infer_habit_log_category,
     init_db,
+    list_webauthn_credentials,
     save_chat_message,
     save_companion_capture,
+    save_webauthn_credential,
     search_lapse_lessons,
+    update_webauthn_sign_count,
 )
 
 _PACE_GRADE_SCORES = {
@@ -226,6 +232,9 @@ async def auth_gate(request: Request, call_next):
         "/api/auth/login",
         "/api/auth/logout",
         "/api/auth/me",
+        "/api/auth/webauthn/status",
+        "/api/auth/webauthn/login/options",
+        "/api/auth/webauthn/login/verify",
         "/api/companion-text",
         "/api/ms-graph/oauth/callback",
         "/api/widget-summary",
@@ -502,21 +511,27 @@ def auth_me(request: Request) -> dict[str, Any]:
     return {"authenticated": _verify_session_token(token)}
 
 
-@app.post("/api/auth/login")
-def auth_login(payload: LoginRequest) -> JSONResponse:
-    if not hmac.compare_digest(payload.password.strip().encode("utf-8"), APP_PASSWORD.encode("utf-8")):
-        raise HTTPException(status_code=401, detail="密碼錯誤，請再試一次")
+def _issue_session_response(payload: dict[str, Any] | None = None) -> JSONResponse:
     token = _make_session_token()
-    resp = JSONResponse({"ok": True, "authenticated": True, "token": token})
+    body = {"ok": True, "authenticated": True, "token": token}
+    if payload:
+        body.update(payload)
+    resp = JSONResponse(body)
     resp.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
-        max_age=60 * 60 * 24 * 30,
         path="/",
     )
     return resp
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: LoginRequest) -> JSONResponse:
+    if not hmac.compare_digest(payload.password.strip().encode("utf-8"), APP_PASSWORD.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="密碼錯誤，請再試一次")
+    return _issue_session_response()
 
 
 @app.post("/api/auth/logout")
@@ -524,6 +539,341 @@ def auth_logout() -> JSONResponse:
     resp = JSONResponse({"ok": True, "authenticated": False})
     resp.delete_cookie(COOKIE_NAME, path="/")
     return resp
+
+
+# ---- WebAuthn / Passkey Biometric Lock (Face ID / Touch ID) ----
+
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(val: str) -> bytes:
+    s = (val or "").strip()
+    pad = "=" * ((4 - len(s) % 4) % 4)
+    return base64.urlsafe_b64decode(s + pad)
+
+
+def _get_webauthn_rp_id(request: Request) -> str:
+    raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost").split(",")[0].strip()
+    return raw_host.split(":")[0].strip().lower() or "localhost"
+
+
+def _make_webauthn_challenge(kind: str, rp_id: str) -> tuple[str, str]:
+    challenge_b64 = _b64u_encode(secrets.token_bytes(32))
+    exp = int(time.time()) + 180
+    payload = f"{kind}.{exp}.{rp_id}.{challenge_b64}"
+    sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return challenge_b64, f"{payload}.{sig}"
+
+
+def _verify_webauthn_challenge(token: str, expected_kind: str) -> tuple[str, str]:
+    parts = (token or "").split(".")
+    if len(parts) != 5:
+        raise HTTPException(status_code=400, detail="Invalid biometric challenge token")
+    kind, exp_s, rp_id, challenge_b64, sig = parts
+    if kind != expected_kind:
+        raise HTTPException(status_code=400, detail="Challenge type mismatch")
+    try:
+        if int(exp_s) < int(time.time()):
+            raise HTTPException(status_code=401, detail="Biometric challenge expired; tap again")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Malformed challenge expiry") from exc
+    expected = hmac.new(SESSION_SECRET, f"{kind}.{exp_s}.{rp_id}.{challenge_b64}".encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=401, detail="Invalid biometric challenge signature")
+    return rp_id, challenge_b64
+
+
+def _cbor_decode(data: bytes, offset: int = 0) -> tuple[Any, int]:
+    """Minimal RFC 8949 CBOR decoder for WebAuthn attestationObject & COSE public keys."""
+    if offset >= len(data):
+        raise ValueError("Unexpected end of CBOR")
+    initial = data[offset]
+    offset += 1
+    major = initial >> 5
+    addl = initial & 0x1F
+
+    def _read_len(a: int, off: int) -> tuple[int, int]:
+        if a < 24:
+            return a, off
+        if a == 24:
+            return data[off], off + 1
+        if a == 25:
+            return int.from_bytes(data[off : off + 2], "big"), off + 2
+        if a == 26:
+            return int.from_bytes(data[off : off + 4], "big"), off + 4
+        if a == 27:
+            return int.from_bytes(data[off : off + 8], "big"), off + 8
+        raise ValueError("Unsupported CBOR length")
+
+    if major == 0:
+        val, offset = _read_len(addl, offset)
+        return val, offset
+    if major == 1:
+        val, offset = _read_len(addl, offset)
+        return -1 - val, offset
+    if major == 2:
+        ln, offset = _read_len(addl, offset)
+        return data[offset : offset + ln], offset + ln
+    if major == 3:
+        ln, offset = _read_len(addl, offset)
+        return data[offset : offset + ln].decode("utf-8", errors="replace"), offset + ln
+    if major == 4:
+        ln, offset = _read_len(addl, offset)
+        arr = []
+        for _ in range(ln):
+            item, offset = _cbor_decode(data, offset)
+            arr.append(item)
+        return arr, offset
+    if major == 5:
+        ln, offset = _read_len(addl, offset)
+        mp: dict[Any, Any] = {}
+        for _ in range(ln):
+            k, offset = _cbor_decode(data, offset)
+            v, offset = _cbor_decode(data, offset)
+            mp[k] = v
+        return mp, offset
+    if major == 6:
+        _, offset = _read_len(addl, offset)
+        return _cbor_decode(data, offset)
+    if major == 7:
+        if addl == 20:
+            return False, offset
+        if addl == 21:
+            return True, offset
+        if addl in (22, 23):
+            return None, offset
+    raise ValueError(f"Unsupported CBOR major type {major}")
+
+
+def _cose_to_pem(cose: dict[Any, Any]) -> tuple[str, int]:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, rsa
+
+    kty = cose.get(1)
+    alg = int(cose.get(3) or -7)
+    if kty == 2:  # EC2
+        crv = cose.get(-1)
+        x = int.from_bytes(cose[-2], "big")
+        y = int.from_bytes(cose[-3], "big")
+        curve_map = {1: ec.SECP256R1(), 2: ec.SECP384R1(), 3: ec.SECP521R1()}
+        curve = curve_map.get(crv)
+        if curve is None:
+            raise ValueError(f"Unsupported EC curve {crv}")
+        pub = ec.EllipticCurvePublicNumbers(x, y, curve).public_key()
+        pem = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+        return pem, alg
+    if kty == 3:  # RSA
+        n = int.from_bytes(cose[-1], "big")
+        e = int.from_bytes(cose[-2], "big")
+        pub = rsa.RSAPublicNumbers(e, n).public_key()
+        pem = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+        return pem, alg
+    raise ValueError(f"Unsupported COSE key type {kty}")
+
+
+def _verify_client_data(client_data_b64: str, expected_type: str, expected_challenge_b64: str, rp_id: str) -> bytes:
+    raw = _b64u_decode(client_data_b64)
+    cd = json.loads(raw.decode("utf-8"))
+    if cd.get("type") != expected_type:
+        raise HTTPException(status_code=400, detail="WebAuthn type mismatch")
+    if not hmac.compare_digest(str(cd.get("challenge") or ""), expected_challenge_b64):
+        raise HTTPException(status_code=401, detail="WebAuthn challenge mismatch")
+    origin_host = (urllib.parse.urlparse(str(cd.get("origin") or "")).hostname or "").lower()
+    if origin_host != rp_id:
+        raise HTTPException(status_code=401, detail=f"WebAuthn origin host mismatch ({origin_host} != {rp_id})")
+    return raw
+
+
+class WebAuthnRegVerifyRequest(BaseModel):
+    challenge_token: str = Field(min_length=10, max_length=600)
+    credential_id: str = Field(min_length=4, max_length=512)
+    client_data_json: str = Field(min_length=10, max_length=4000)
+    attestation_object: str = Field(default="", max_length=16000)
+    public_key_spki: str = Field(default="", max_length=4000)
+    alg: int = -7
+    device_label: str = Field(default="iPhone / iPad Passkey", max_length=80)
+
+
+class WebAuthnAuthVerifyRequest(BaseModel):
+    challenge_token: str = Field(min_length=10, max_length=600)
+    credential_id: str = Field(min_length=4, max_length=512)
+    authenticator_data: str = Field(min_length=10, max_length=4000)
+    client_data_json: str = Field(min_length=10, max_length=4000)
+    signature: str = Field(min_length=10, max_length=4000)
+
+
+@app.get("/api/auth/webauthn/status")
+def webauthn_status() -> dict[str, Any]:
+    with get_conn() as conn:
+        creds = list_webauthn_credentials(conn)
+    return {"has_passkey": len(creds) > 0, "count": len(creds)}
+
+
+@app.get("/api/auth/webauthn/credentials")
+def webauthn_list_credentials() -> dict[str, Any]:
+    with get_conn() as conn:
+        creds = list_webauthn_credentials(conn)
+    return {"credentials": creds}
+
+
+@app.delete("/api/auth/webauthn/credentials/{cred_id}")
+def webauthn_remove_credential(cred_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        delete_webauthn_credential(conn, cred_id)
+        creds = list_webauthn_credentials(conn)
+    return {"ok": True, "credentials": creds}
+
+
+@app.post("/api/auth/webauthn/register/options")
+def webauthn_register_options(request: Request) -> dict[str, Any]:
+    rp_id = _get_webauthn_rp_id(request)
+    challenge_b64, challenge_token = _make_webauthn_challenge("reg", rp_id)
+    with get_conn() as conn:
+        existing = list_webauthn_credentials(conn)
+    return {
+        "challenge_token": challenge_token,
+        "publicKey": {
+            "challenge": challenge_b64,
+            "rp": {"name": "Jarvis Life OS", "id": rp_id},
+            "user": {
+                "id": _b64u_encode(b"jarvis-owner-primary"),
+                "name": "jarvis-owner",
+                "displayName": "Jarvis Owner",
+            },
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": -7},
+                {"type": "public-key", "alg": -257},
+            ],
+            "timeout": 60000,
+            "attestation": "none",
+            "authenticatorSelection": {
+                "authenticatorAttachment": "platform",
+                "residentKey": "preferred",
+                "userVerification": "required",
+            },
+            "excludeCredentials": [
+                {"type": "public-key", "id": c["credential_id"]} for c in existing
+            ],
+        },
+    }
+
+
+@app.post("/api/auth/webauthn/register/verify")
+def webauthn_register_verify(payload: WebAuthnRegVerifyRequest) -> dict[str, Any]:
+    from cryptography.hazmat.primitives import serialization
+
+    rp_id, expected_chal = _verify_webauthn_challenge(payload.challenge_token, "reg")
+    _verify_client_data(payload.client_data_json, "webauthn.create", expected_chal, rp_id)
+
+    pem_str = ""
+    alg = int(payload.alg or -7)
+    sign_count = 0
+    cred_id_final = payload.credential_id.strip()
+
+    if payload.attestation_object.strip():
+        att_obj, _ = _cbor_decode(_b64u_decode(payload.attestation_object))
+        auth_data = att_obj.get("authData") if isinstance(att_obj, dict) else None
+        if not isinstance(auth_data, (bytes, bytearray)) or len(auth_data) < 55:
+            raise HTTPException(status_code=400, detail="Invalid authenticator authData")
+        if not hmac.compare_digest(bytes(auth_data[:32]), hashlib.sha256(rp_id.encode("utf-8")).digest()):
+            raise HTTPException(status_code=401, detail="RP ID hash mismatch")
+        flags = auth_data[32]
+        if not (flags & 0x01):
+            raise HTTPException(status_code=401, detail="User presence check failed")
+        sign_count = int.from_bytes(auth_data[33:37], "big")
+        if flags & 0x40:
+            cred_len = int.from_bytes(auth_data[53:55], "big")
+            raw_cid = bytes(auth_data[55 : 55 + cred_len])
+            if raw_cid:
+                cred_id_final = _b64u_encode(raw_cid)
+            cose_bytes = bytes(auth_data[55 + cred_len :])
+            if cose_bytes and not payload.public_key_spki.strip():
+                cose_map, _ = _cbor_decode(cose_bytes)
+                pem_str, alg = _cose_to_pem(cose_map)
+
+    if payload.public_key_spki.strip() and not pem_str:
+        pub = serialization.load_der_public_key(_b64u_decode(payload.public_key_spki))
+        pem_str = pub.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+
+    if not pem_str:
+        raise HTTPException(status_code=400, detail="Could not extract WebAuthn public key")
+
+    with get_conn() as conn:
+        saved = save_webauthn_credential(
+            conn,
+            credential_id=cred_id_final,
+            public_key_pem=pem_str,
+            alg=alg,
+            sign_count=sign_count,
+            device_label=payload.device_label,
+        )
+        creds = list_webauthn_credentials(conn)
+    return {"ok": True, "credential": saved, "credentials": creds}
+
+
+@app.post("/api/auth/webauthn/login/options")
+def webauthn_login_options(request: Request) -> dict[str, Any]:
+    rp_id = _get_webauthn_rp_id(request)
+    with get_conn() as conn:
+        creds = list_webauthn_credentials(conn)
+    if not creds:
+        raise HTTPException(status_code=404, detail="No Face ID / Passkey registered on this server yet")
+    challenge_b64, challenge_token = _make_webauthn_challenge("auth", rp_id)
+    return {
+        "challenge_token": challenge_token,
+        "publicKey": {
+            "challenge": challenge_b64,
+            "rpId": rp_id,
+            "timeout": 60000,
+            "userVerification": "required",
+            "allowCredentials": [
+                {"type": "public-key", "id": c["credential_id"]} for c in creds
+            ],
+        },
+    }
+
+
+@app.post("/api/auth/webauthn/login/verify")
+def webauthn_login_verify(payload: WebAuthnAuthVerifyRequest) -> JSONResponse:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+
+    rp_id, expected_chal = _verify_webauthn_challenge(payload.challenge_token, "auth")
+    client_data_raw = _verify_client_data(payload.client_data_json, "webauthn.get", expected_chal, rp_id)
+
+    with get_conn() as conn:
+        cred = get_webauthn_credential(conn, payload.credential_id.strip())
+    if cred is None:
+        raise HTTPException(status_code=401, detail="Passkey not recognized — please unlock with Master Password")
+
+    auth_data = _b64u_decode(payload.authenticator_data)
+    if len(auth_data) < 37:
+        raise HTTPException(status_code=400, detail="Malformed authenticatorData")
+    if not hmac.compare_digest(auth_data[:32], hashlib.sha256(rp_id.encode("utf-8")).digest()):
+        raise HTTPException(status_code=401, detail="RP ID mismatch")
+    if not (auth_data[32] & 0x01):
+        raise HTTPException(status_code=401, detail="User presence required")
+
+    signed_bytes = auth_data + hashlib.sha256(client_data_raw).digest()
+    sig_bytes = _b64u_decode(payload.signature)
+    pub = serialization.load_pem_public_key(cred["public_key_pem"].encode("ascii"))
+
+    try:
+        if isinstance(pub, ec.EllipticCurvePublicKey):
+            pub.verify(sig_bytes, signed_bytes, ec.ECDSA(hashes.SHA256()))
+        elif isinstance(pub, rsa.RSAPublicKey):
+            pub.verify(sig_bytes, signed_bytes, padding.PKCS1v15(), hashes.SHA256())
+        else:
+            raise HTTPException(status_code=400, detail="Unsupported key type")
+    except InvalidSignature as exc:
+        raise HTTPException(status_code=401, detail="Biometric signature verification failed") from exc
+
+    new_cnt = int.from_bytes(auth_data[33:37], "big")
+    with get_conn() as conn:
+        update_webauthn_sign_count(conn, cred["credential_id"], new_cnt)
+    return _issue_session_response({"method": "webauthn"})
 
 
 # ---- Core Routes ----

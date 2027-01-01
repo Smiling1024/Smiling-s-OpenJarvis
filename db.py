@@ -47,6 +47,7 @@ _SERIAL_TABLES = {
     "push_subscriptions",
     "watched_sites",
     "companion_captures",
+    "webauthn_credentials",
 }
 
 _PG_NOW_EXPR = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
@@ -641,6 +642,16 @@ def init_db(today_str: str | None = None) -> None:
                 calibration_note TEXT NOT NULL DEFAULT '',
                 basis_json TEXT NOT NULL DEFAULT '{}',
                 locked_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS webauthn_credentials (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                credential_id TEXT UNIQUE NOT NULL,
+                public_key_pem TEXT NOT NULL,
+                alg INTEGER NOT NULL DEFAULT -7,
+                sign_count INTEGER NOT NULL DEFAULT 0,
+                device_label TEXT NOT NULL DEFAULT 'iPhone / iPad Passkey',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
             CREATE INDEX IF NOT EXISTS idx_tasks_date ON tasks(date);
@@ -3676,6 +3687,70 @@ def compute_live_monthly_scorecard(
         "categories": categories,
         "metrics": m,
     }
+
+
+# ---- WebAuthn / Passkey Biometric Credentials ----
+
+def list_webauthn_credentials(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT id, credential_id, alg, sign_count, device_label, created_at
+        FROM webauthn_credentials
+        ORDER BY id DESC
+        """
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_webauthn_credential(conn: sqlite3.Connection, credential_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT id, credential_id, public_key_pem, alg, sign_count, device_label, created_at
+        FROM webauthn_credentials
+        WHERE credential_id = ?
+        """,
+        (credential_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def save_webauthn_credential(
+    conn: sqlite3.Connection,
+    credential_id: str,
+    public_key_pem: str,
+    alg: int = -7,
+    sign_count: int = 0,
+    device_label: str = "iPhone / iPad Passkey",
+) -> dict[str, Any]:
+    conn.execute(
+        """
+        INSERT INTO webauthn_credentials (credential_id, public_key_pem, alg, sign_count, device_label)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(credential_id) DO UPDATE SET
+            public_key_pem = excluded.public_key_pem,
+            alg = excluded.alg,
+            sign_count = excluded.sign_count,
+            device_label = excluded.device_label
+        """,
+        (credential_id, public_key_pem, int(alg), int(sign_count), (device_label or "Passkey")[:80]),
+    )
+    row = conn.execute(
+        "SELECT id, credential_id, alg, sign_count, device_label, created_at FROM webauthn_credentials WHERE credential_id = ?",
+        (credential_id,),
+    ).fetchone()
+    return dict(row) if row is not None else {}
+
+
+def update_webauthn_sign_count(conn: sqlite3.Connection, credential_id: str, sign_count: int) -> None:
+    conn.execute(
+        "UPDATE webauthn_credentials SET sign_count = ? WHERE credential_id = ?",
+        (int(sign_count), credential_id),
+    )
+
+
+def delete_webauthn_credential(conn: sqlite3.Connection, cred_row_id: int) -> None:
+    conn.execute("DELETE FROM webauthn_credentials WHERE id = ?", (int(cred_row_id),))
+
 
 
 
