@@ -1430,6 +1430,126 @@ body.companion-mode #coach-close-btn {
   display: none;
 }
 
+/* ---- Autonomous Monthly AI Judge & Objective Scorecard ---- */
+
+.lock-pill {
+  background: rgba(75, 155, 126, 0.12);
+  border: 1px solid rgba(75, 155, 126, 0.34);
+  color: #82C9AE;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 8px;
+}
+
+.lock-pill.pending {
+  background: rgba(181, 138, 74, 0.12);
+  border-color: rgba(181, 138, 74, 0.34);
+  color: #D9B06A;
+}
+
+.calibration-note-box {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+}
+
+.calibration-note-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.calibration-note-body {
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+
+.scorecard-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scorecard-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.scorecard-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.scorecard-progress-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.scorecard-progress-val {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.scorecard-pct {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+.scorecard-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.scorecard-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.35s ease;
+}
+
+.scorecard-bar-fill.met {
+  background: #5EC29D;
+}
+
+.scorecard-gap {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.scorecard-gap.met {
+  color: #82C9AE;
+  font-weight: 500;
+}
+
+.scorecard-submeta {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+
 
 
 

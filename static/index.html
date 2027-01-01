@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20270101_v3">
+  <link rel="stylesheet" href="/static/styles.css?v=20270101_v4">
 </head>
 <body>
   <!-- Password Login Gate -->
@@ -814,25 +814,45 @@
         </div>
       </div>
 
-      <!-- More: Monthly Executive Review & Automatic Improvement Engine -->
+      <!-- More: Monthly Executive Review & Autonomous Objective Scorecard -->
       <div id="more-review" class="more-sub" style="display:none;">
         <article class="card" style="margin-bottom:16px;">
           <div class="card-head">
             <div>
-              <div class="section-label" style="margin-bottom:2px;">Automatic Improvement Engine</div>
-              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                <h2 id="mr-headline" class="card-title">Monthly Executive Review</h2>
-                <span id="mr-overall-grade" class="grade-badge grade-b tabular" title="Overall Monthly Grade">B</span>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+                <span class="section-label" style="margin:0;">Autonomous AI Judge &amp; Scorecard</span>
+                <span id="mr-lock-pill" class="badge lock-pill tabular">🔒 AI-Locked</span>
               </div>
-              <div id="mr-window" class="card-sub tabular">Last 30 days across all 5 graded domains</div>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <h2 id="mr-headline" class="card-title">Monthly Objective Scorecard</h2>
+                <span id="mr-overall-grade" class="grade-badge grade-b tabular" title="Live Overall Monthly Grade">B</span>
+              </div>
+              <div id="mr-window" class="card-sub tabular">Live month-to-date progress vs. Jarvis-locked A standards</div>
             </div>
             <button id="mr-generate-btn" class="btn-accent" type="button">Generate Review</button>
           </div>
-          <div id="mr-kpis" class="mr-kpi-grid"></div>
-          <div id="mr-exec-summary" class="briefing-strip" style="margin-top:12px;">Tap "Generate Review" for OpenJarvis to grade and synthesize your Gym PPL lifts, Skill Practice, Study hours, Macros, Habits, and Mood/Sleep into a Traditional Chinese executive roadmap.</div>
+          <div id="mr-calibration-wrap" class="calibration-note-box">
+            <div class="calibration-note-head">
+              <span class="section-label" style="margin:0;">Jarvis Calibration Note</span>
+              <span id="mr-locked-meta" class="card-sub tabular" style="margin:0;"></span>
+            </div>
+            <div id="mr-calibration-note" class="calibration-note-body">Analyzing previous month logs, active goals, habit difficulty tiers, and sleep/energy baseline…</div>
+          </div>
         </article>
 
-        <div id="mr-domains-grid" class="two-col" style="margin-bottom:16px;"></div>
+        <div id="mr-scorecard-grid" class="two-col" style="margin-bottom:16px;"></div>
+
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">Executive Synthesis</div>
+              <h2 class="card-title">Jarvis Monthly Diagnosis &amp; Domain Feedback</h2>
+            </div>
+          </div>
+          <div id="mr-kpis" class="mr-kpi-grid" style="margin-bottom:12px;"></div>
+          <div id="mr-exec-summary" class="briefing-strip" style="margin-bottom:12px;">Tap "Generate Review" for OpenJarvis to synthesize your performance against this month's locked A-grade standards.</div>
+          <div id="mr-domains-grid" class="two-col"></div>
+        </article>
 
         <article class="card">
           <div class="card-head">
@@ -1306,6 +1326,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20270101_v3"></script>
+  <script src="/static/app.js?v=20270101_v4"></script>
 </body>
 </html>

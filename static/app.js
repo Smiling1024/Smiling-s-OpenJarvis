@@ -58,6 +58,8 @@
     companionPollTimer: null,
     companionBusy: false,
     epTone: "formal_academic",
+    calibratingMonth: "",
+    scorecardTimer: null,
   };
 
   function toast(msg, delay = 0) {
@@ -78,7 +80,57 @@
     if (show) setTimeout(() => $("login-password")?.focus(), 100);
   }
 
+  function scheduleScorecardRefresh() {
+    clearTimeout(state.scorecardTimer);
+    state.scorecardTimer = setTimeout(() => {
+      refreshMonthlyScorecard();
+    }, 260);
+  }
+
+  async function refreshMonthlyScorecard() {
+    if (!state.data) return;
+    try {
+      const res = await fetch(`/api/monthly-scorecard?date=${encodeURIComponent(state.date)}`, { credentials: "same-origin" });
+      if (!res.ok) return;
+      const d = await res.json();
+      if (state.data) {
+        if (d.monthly_benchmark) state.data.monthly_benchmark = d.monthly_benchmark;
+        if (d.monthly_scorecard) state.data.monthly_scorecard = d.monthly_scorecard;
+        renderMonthlyReview(state.data);
+      }
+    } catch (_) {}
+  }
+
+  async function ensureMonthCalibrated(dateStr) {
+    const mKey = (dateStr || state.date || "").slice(0, 7);
+    if (!mKey || (state.data?.monthly_benchmark && state.data.monthly_benchmark.month === mKey)) return;
+    if (state.calibratingMonth === mKey) return;
+    state.calibratingMonth = mKey;
+    if (state.data) renderMonthlyReview(state.data);
+    try {
+      const res = await fetch(`/api/monthly-benchmarks/calibrate?date=${encodeURIComponent(dateStr || state.date)}`, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.ok) {
+        const d = await res.json();
+        if (state.data) {
+          state.data.monthly_benchmark = d.monthly_benchmark;
+          state.data.monthly_scorecard = d.monthly_scorecard;
+          renderMonthlyReview(state.data);
+        }
+        toast(`Jarvis locked ${mKey} A-grade benchmarks 🔒`);
+      }
+    } catch (_) {
+    } finally {
+      state.calibratingMonth = "";
+      if (state.data) renderMonthlyReview(state.data);
+    }
+  }
+
   async function api(url, opts = {}) {
+    const method = (opts.method || "GET").toUpperCase();
     const res = await fetch(url, {
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -96,7 +148,14 @@
       } catch (_) {}
       throw new Error(msg);
     }
-    return res.json();
+    const data = await res.json();
+    if (
+      method !== "GET" &&
+      /^\/api\/(habits|study|practice|workouts|nutrition|water|checkin|finance|coach|rest-mode|goals)/.test(url)
+    ) {
+      scheduleScorecardRefresh();
+    }
+    return data;
   }
 
   function speak(text) {
@@ -116,6 +175,7 @@
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === sectionId));
     if (tab === "plan" && state.planSub === "schedule") loadScheduleRange();
+    if (tab === "more" && state.moreSub === "review") refreshMonthlyScorecard();
   }
   const setTab = switchTab;
 
@@ -142,6 +202,10 @@
     state.moreSub = sub;
     document.querySelectorAll("[data-more-sub]").forEach((b) => b.classList.toggle("active", b.dataset.moreSub === sub));
     document.querySelectorAll(".more-sub").forEach((s) => (s.style.display = s.id === `more-${sub}` ? "block" : "none"));
+    if (sub === "review") {
+      if (state.data && !state.data.monthly_benchmark) ensureMonthCalibrated(state.date);
+      else refreshMonthlyScorecard();
+    }
   }
 
   const LOG_CAT_META = {
@@ -1310,39 +1374,104 @@
   function renderMonthlyReview(data) {
     const m = data.monthly_metrics || {};
     const rev = data.monthly_review;
-    if ($("mr-window")) {
-      $("mr-window").textContent = m.window ? `Window: ${m.window} (5 Graded Domains)` : "Last 30 days across all 5 graded domains";
+    const bm = data.monthly_benchmark;
+    const sc = data.monthly_scorecard;
+    const monthKey = sc?.month || bm?.month || (data.date || "").slice(0, 7);
+
+    const lockPill = $("mr-lock-pill");
+    if (lockPill) {
+      if (bm && bm.locked) {
+        lockPill.className = "badge lock-pill tabular";
+        lockPill.textContent = `🔒 AI-Locked · ${bm.month}`;
+      } else {
+        lockPill.className = "badge lock-pill pending tabular";
+        lockPill.textContent = state.calibratingMonth === monthKey ? `⏳ Calibrating ${monthKey}…` : `⏳ Pending AI Lock`;
+      }
     }
+    if ($("mr-locked-meta")) {
+      const daysInfo = sc ? `Day ${sc.days_elapsed}/${sc.days_in_month} · ${sc.days_remaining}d left` : "";
+      const lockDt = bm?.locked_at ? `Locked ${String(bm.locked_at).slice(0, 10)}` : "";
+      $("mr-locked-meta").textContent = [lockDt, daysInfo].filter(Boolean).join(" · ");
+    }
+    if ($("mr-calibration-note")) {
+      if (bm && bm.calibration_note) {
+        $("mr-calibration-note").textContent = bm.calibration_note;
+      } else if (state.calibratingMonth === monthKey) {
+        $("mr-calibration-note").textContent = "Jarvis is analyzing your previous month logs, active Annual/Quarterly goals, habit difficulty tiers, and recent sleep/energy baseline to lock this month's A-grade standards…";
+      } else {
+        $("mr-calibration-note").textContent = "Waiting for Jarvis to lock this month's autonomous A-grade benchmarks…";
+      }
+    }
+
+    if ($("mr-window")) {
+      $("mr-window").textContent = sc
+        ? `Month ${sc.month} (${sc.days_elapsed}/${sc.days_in_month} days) · Live objective grading (no manual override)`
+        : "Live month-to-date progress vs. Jarvis-locked A standards";
+    }
+
+    const liveGrade = sc?.overall_grade || rev?.overall_grade || "B";
+    const og = $("mr-overall-grade");
+    if (og) {
+      og.textContent = liveGrade;
+      og.className = `grade-badge ${gradeClass(liveGrade)} tabular`;
+    }
+
+    if ($("mr-scorecard-grid")) {
+      const cats = sc?.categories || [];
+      $("mr-scorecard-grid").innerHTML = cats.length
+        ? cats
+            .map((c) => {
+              const met = String(c.gap_text || "").includes("met ✓");
+              return `
+          <article class="card scorecard-card">
+            <div class="scorecard-head">
+              <div>
+                <div class="section-label" style="margin:0;">${esc(c.title)}</div>
+                <span class="scorecard-target-pill tabular">🔒 ${esc(c.target_label)}</span>
+              </div>
+              <span class="grade-badge ${gradeClass(c.grade)} tabular" title="Current Grade">${esc(c.grade)}</span>
+            </div>
+            <div class="scorecard-progress-row">
+              <div class="scorecard-progress-val tabular">${esc(c.progress_text)}</div>
+              <div class="scorecard-pct tabular">${Number(c.pct || 0)}% of A</div>
+            </div>
+            <div class="scorecard-bar">
+              <div class="scorecard-bar-fill ${met ? "met" : ""}" style="width:${Math.min(100, Math.max(0, Number(c.pct || 0)))}%"></div>
+            </div>
+            <div class="scorecard-gap ${met ? "met" : ""} tabular">${esc(c.gap_text)}</div>
+            <div class="scorecard-submeta tabular">${esc(c.sub_meta || "")}</div>
+          </article>`;
+            })
+            .join("")
+        : `<div class="empty-state">Calibrating live scorecard…</div>`;
+    }
+
     if ($("mr-kpis") && m.gym) {
       $("mr-kpis").innerHTML = [
         { lbl: "Gym (30d)", val: `${m.gym.sessions} sess · ${Math.round(m.gym.volume_kg || 0).toLocaleString()} kg` },
         { lbl: "Skill Practice", val: `${m.practice?.sessions || 0} sess · ${m.practice?.total_min || 0}m` },
-        { lbl: "Study Hours", val: `${m.study?.total_hours || 0}h (focus ${m.study?.avg_focus || 0})` },
-        { lbl: "Avg Macros", val: `${m.nutrition?.avg_protein_g || 0}g P · ${m.nutrition?.avg_calories || 0} kcal` },
-        { lbl: "Habit Rate", val: `${m.habits?.avg_rate_pct || 0}%` },
-        { lbl: "Mood / Sleep", val: `${m.wellbeing?.avg_mood || 0}/10 · ${m.wellbeing?.avg_sleep_hours || 0}h` },
+        { lbl: "Study Hours (30d)", val: `${m.study?.total_hours || 0}h (focus ${m.study?.avg_focus || 0})` },
+        { lbl: "Avg Macros (30d)", val: `${m.nutrition?.avg_protein_g || 0}g P · ${m.nutrition?.avg_calories || 0} kcal` },
+        { lbl: "Habit Rate (30d)", val: `${m.habits?.avg_rate_pct || 0}%` },
+        { lbl: "Mood / Sleep (30d)", val: `${m.wellbeing?.avg_mood || 0}/10 · ${m.wellbeing?.avg_sleep_hours || 0}h` },
       ]
         .map((k) => `<div class="mr-kpi"><div class="mr-kpi-lbl">${esc(k.lbl)}</div><div class="mr-kpi-val tabular">${esc(k.val)}</div></div>`)
         .join("");
     }
     if (rev) {
-      if ($("mr-headline")) $("mr-headline").textContent = rev.headline || "Monthly Executive Review";
-      const og = $("mr-overall-grade");
-      if (og) {
-        const g = rev.overall_grade || "B";
-        og.textContent = g;
-        og.className = `grade-badge ${gradeClass(g)} tabular`;
-      }
+      if ($("mr-headline")) $("mr-headline").textContent = rev.headline || "Monthly Objective Scorecard";
       if ($("mr-exec-summary")) $("mr-exec-summary").textContent = rev.executive_summary || "";
       const dh = rev.domain_highlights || {};
       const sg = rev.section_grades || {};
+      const catGrade = (k, fb) => (sc?.categories || []).find((x) => x.key === k)?.grade || fb || "B";
       const studyPracticeBody = dh.study_practice || [dh.study, dh.practice].filter(Boolean).join(" ");
       const domEntries = [
-        { key: "gym", title: "Gym Progression", grade: sg.gym || "B", body: dh.gym },
-        { key: "nutrition", title: "Nutrition & Macros", grade: sg.nutrition || "B", body: dh.nutrition },
-        { key: "habits", title: "Routines Consistency", grade: sg.habits || "B", body: dh.habits },
-        { key: "study_practice", title: "Study & Skill Practice", grade: sg.study_practice || "B", body: studyPracticeBody },
-        { key: "wellbeing", title: "Mood & Sleep", grade: sg.wellbeing || "B", body: dh.wellbeing },
+        { key: "study_practice", title: "Study & Skill Practice", grade: catGrade("study", sg.study_practice), body: studyPracticeBody },
+        { key: "gym", title: "Gym Progression", grade: catGrade("gym", sg.gym), body: dh.gym },
+        { key: "habits", title: "Routines Consistency", grade: catGrade("habits", sg.habits), body: dh.habits },
+        { key: "nutrition", title: "Nutrition & Protein", grade: catGrade("nutrition", sg.nutrition), body: dh.nutrition },
+        { key: "finance", title: "Savings Rate", grade: catGrade("finance", sg.finance), body: dh.finance || (sc?.categories || []).find((x) => x.key === "finance")?.gap_text },
+        { key: "wellbeing", title: "Sleep & Mood", grade: catGrade("wellbeing", sg.wellbeing), body: dh.wellbeing },
       ];
       if ($("mr-domains-grid")) {
         $("mr-domains-grid").innerHTML = domEntries
