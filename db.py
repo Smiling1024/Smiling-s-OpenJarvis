@@ -43,6 +43,8 @@ _SERIAL_TABLES = {
     "finance_transactions",
     "email_alerts",
     "push_subscriptions",
+    "watched_sites",
+    "companion_captures",
 }
 
 _PG_NOW_EXPR = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
@@ -600,6 +602,29 @@ def init_db(today_str: str | None = None) -> None:
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS watched_sites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_hash TEXT NOT NULL DEFAULT '',
+                last_excerpt TEXT NOT NULL DEFAULT '',
+                last_summary TEXT NOT NULL DEFAULT '',
+                last_checked_at TEXT NOT NULL DEFAULT '',
+                last_changed_at TEXT NOT NULL DEFAULT '',
+                last_status TEXT NOT NULL DEFAULT 'Pending',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS companion_captures (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                page_text TEXT NOT NULL DEFAULT '',
+                ai_advice TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_date ON tasks(date);
             CREATE INDEX IF NOT EXISTS idx_habit_logs_date ON habit_logs(date);
             CREATE INDEX IF NOT EXISTS idx_workouts_date ON workouts(date);
@@ -614,6 +639,7 @@ def init_db(today_str: str | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_lapse_created ON lapse_lessons(created_at);
             CREATE INDEX IF NOT EXISTS idx_finance_tx_date ON finance_transactions(date);
             CREATE INDEX IF NOT EXISTS idx_email_alerts_dismissed ON email_alerts(dismissed, id);
+            CREATE INDEX IF NOT EXISTS idx_watched_sites_enabled ON watched_sites(enabled, id);
             """
             )
         )
@@ -657,7 +683,15 @@ def init_db(today_str: str | None = None) -> None:
             ("ms_graph_access_token", ""),
             ("ms_graph_refresh_token", ""),
             ("ms_graph_client_id", ""),
+            ("ms_graph_client_secret", ""),
             ("ms_graph_tenant_id", "common"),
+            ("ms_graph_user_email", ""),
+            ("ms_graph_user_name", ""),
+            ("personal_writing_style", ""),
+            ("personal_sample_replies", ""),
+            ("companion_token", (os.environ.get("COMPANION_TOKEN") or "你的專屬密鑰").strip()),
+            ("watcher_last_run", ""),
+            ("watcher_last_status", "Idle"),
             ("vapid_public_key", ""),
             ("vapid_private_key", ""),
             ("vapid_subject", "mailto:jarvis@liferebuild.local"),
@@ -2185,6 +2219,8 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             "finance": get_finance_snapshot(conn, date_str),
             "sentinel": get_sentinel_state(conn),
             "email_alerts": get_active_email_alerts(conn),
+            "watched_sites": get_watched_sites(conn),
+            "latest_companion": get_latest_companion_capture(conn),
         }
 
 
@@ -2867,7 +2903,15 @@ def get_sentinel_config_raw(conn: sqlite3.Connection) -> dict[str, str]:
         "ms_graph_access_token",
         "ms_graph_refresh_token",
         "ms_graph_client_id",
+        "ms_graph_client_secret",
         "ms_graph_tenant_id",
+        "ms_graph_user_email",
+        "ms_graph_user_name",
+        "personal_writing_style",
+        "personal_sample_replies",
+        "companion_token",
+        "watcher_last_run",
+        "watcher_last_status",
         "vapid_public_key",
         "vapid_private_key",
         "vapid_subject",
@@ -2881,6 +2925,8 @@ def get_sentinel_config_raw(conn: sqlite3.Connection) -> dict[str, str]:
         out[r["key"]] = r["value"] or ""
     if not out["ms_graph_tenant_id"]:
         out["ms_graph_tenant_id"] = "common"
+    if not out["companion_token"]:
+        out["companion_token"] = (os.environ.get("COMPANION_TOKEN") or "你的專屬密鑰").strip()
     return out
 
 
@@ -2894,7 +2940,15 @@ def get_sentinel_state(conn: sqlite3.Connection) -> dict[str, Any]:
         "poll_interval_min": 15,
         "ms_graph_connected": has_graph,
         "ms_graph_client_id": raw["ms_graph_client_id"],
+        "ms_graph_has_secret": bool(raw["ms_graph_client_secret"].strip()),
         "ms_graph_tenant_id": raw["ms_graph_tenant_id"] or "common",
+        "ms_graph_user_email": raw["ms_graph_user_email"],
+        "ms_graph_user_name": raw["ms_graph_user_name"],
+        "personal_writing_style": raw["personal_writing_style"],
+        "personal_sample_replies": raw["personal_sample_replies"],
+        "companion_token": raw["companion_token"],
+        "watcher_last_run": raw["watcher_last_run"],
+        "watcher_last_status": raw["watcher_last_status"] or "Idle",
         "push_subscriptions_count": int(sub_cnt or 0),
         "vapid_public_key": pub,
         "last_run": raw["sentinel_last_run"],
@@ -2912,6 +2966,49 @@ def get_active_email_alerts(conn: sqlite3.Connection, include_dismissed: bool = 
         sql += "WHERE dismissed = 0 "
     sql += "ORDER BY id DESC LIMIT 12"
     return [dict(r) for r in conn.execute(sql).fetchall()]
+
+
+def get_watched_sites(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT id, name, url, enabled, last_hash, last_excerpt, last_summary, "
+        "last_checked_at, last_changed_at, last_status, created_at "
+        "FROM watched_sites ORDER BY id DESC"
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["enabled"] = bool(d.get("enabled"))
+        out.append(d)
+    return out
+
+
+def get_latest_companion_capture(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT id, title, url, page_text, ai_advice, created_at "
+        "FROM companion_captures ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def save_companion_capture(title: str, url: str, page_text: str) -> dict[str, Any]:
+    t = (title or "").strip()[:240] or "Shared Page"
+    u = (url or "").strip()[:1500]
+    txt = (page_text or "").strip()[:25000]
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO companion_captures (title, url, page_text, ai_advice) VALUES (?, ?, ?, '')",
+            (t, u, txt),
+        )
+        cid = int(cur.lastrowid) if cur.lastrowid else 0
+        row = conn.execute(
+            "SELECT id, title, url, page_text, ai_advice, created_at FROM companion_captures WHERE id = ?",
+            (cid,),
+        ).fetchone()
+        # Keep only the latest 30 captures so table stays compact
+        conn.execute(
+            "DELETE FROM companion_captures WHERE id NOT IN (SELECT id FROM companion_captures ORDER BY id DESC LIMIT 30)"
+        )
+    return dict(row) if row is not None else {"id": cid, "title": t, "url": u, "page_text": txt, "ai_advice": "", "created_at": ""}
 
 
 
