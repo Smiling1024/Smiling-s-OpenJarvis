@@ -803,7 +803,11 @@
     const chips = (msg.actions || []).length
       ? `<div style="display:flex;flex-wrap:wrap;gap:4px;">${msg.actions.map((a) => `<span class="badge badge-accent">✓ ${esc(a.label)}</span>`).join("")}</div>`
       : "";
-    el.innerHTML = `<div class="msg-bubble">${esc(msg.content)}</div>${msg.role === "assistant" ? chips : ""}`;
+    const imgHtml =
+      msg.image_data && String(msg.image_data).startsWith("data:image/")
+        ? `<img class="msg-img" src="${msg.image_data}" alt="Attached screenshot">`
+        : "";
+    el.innerHTML = `<div class="msg-bubble">${imgHtml}${esc(msg.content)}</div>${msg.role === "assistant" ? chips : ""}`;
     box.appendChild(el);
     box.scrollTop = box.scrollHeight;
   }
@@ -1679,6 +1683,17 @@
     $("mf-fill").style.width = `${Math.min(100, Math.round((summary.fat_g / fG) * 100))}%`;
 
     $("water-badge").textContent = `${summary.water_ml.toLocaleString()} / ${settings.water_goal_ml.toLocaleString()} ml`;
+    const actBadge = $("activity-badge");
+    if (actBadge) {
+      const st = Number(summary.steps || 0);
+      const ak = Number(summary.active_kcal || 0);
+      if (st > 0 || ak > 0) {
+        actBadge.style.display = "inline-flex";
+        actBadge.textContent = `${st.toLocaleString()} steps · ${ak} active kcal`;
+      } else {
+        actBadge.style.display = "none";
+      }
+    }
     $("water-fill").style.width = `${Math.min(100, Math.round((summary.water_ml / Math.max(1, settings.water_goal_ml)) * 100))}%`;
     $("meals-list").innerHTML = nutrition.length
       ? nutrition
@@ -2218,6 +2233,9 @@
     if ($("cp-shortcut-url")) {
       $("cp-shortcut-url").textContent = `${window.location.origin}/api/companion-text?token=${encodeURIComponent(tok)}`;
     }
+    if ($("ingest-webhook-url")) {
+      $("ingest-webhook-url").textContent = `${window.location.origin}/api/integrations/ingest?token=${encodeURIComponent(tok)}`;
+    }
     if ($("asst-style-input") && document.activeElement !== $("asst-style-input")) {
       $("asst-style-input").value = sen.personal_writing_style || "";
     }
@@ -2248,6 +2266,48 @@
             )
             .join("")
         : `<div class="empty-state">No active urgent academic alerts.</div>`;
+    }
+
+    const atHabitSel = $("at-habit-select");
+    const habits = (data.habits || []);
+    if (atHabitSel) {
+      const prevVal = atHabitSel.value;
+      atHabitSel.innerHTML = habits.length
+        ? habits.map((h) => `<option value="${h.id}">${esc(h.title)}</option>`).join("")
+        : `<option value="">Create a routine in Plan first</option>`;
+      if (prevVal && habits.some((h) => String(h.id) === String(prevVal))) {
+        atHabitSel.value = prevVal;
+      }
+    }
+    const atListEl = $("auto-tick-rules-list");
+    if (atListEl) {
+      const METRIC_LABELS = {
+        steps: "Steps ≥",
+        study_min: "Study min ≥",
+        protein_g: "Protein (g) ≥",
+        calories_under: "Calories ≤",
+      };
+      const rules = data.auto_tick_rules || [];
+      atListEl.innerHTML = rules.length
+        ? rules
+            .map(
+              (r) => `
+          <div class="plan-row" style="grid-template-columns:1fr auto auto;gap:8px;align-items:center;">
+            <div style="min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="badge ${r.enabled ? "badge-accent" : ""} tabular">${esc(METRIC_LABELS[r.metric] || r.metric)} ${Number(r.threshold).toLocaleString()}</span>
+                <strong style="font-size:0.84rem;">→ ${esc(r.habit_title || "Unknown Routine")}</strong>
+              </div>
+              <div style="font-size:0.72rem;color:var(--text-muted);margin-top:2px;">
+                ${r.last_notified_date === data.date ? `Auto-ticked &amp; pushed today (${esc(r.last_notified_date)}) ✓` : "Armed for today's incoming Shortcuts"}
+              </div>
+            </div>
+            <button class="pill ${r.enabled ? "active" : ""}" type="button" data-at-toggle="${r.id}" style="font-size:0.72rem;padding:3px 9px;">${r.enabled ? "Active" : "Paused"}</button>
+            <button class="del-btn" type="button" data-at-del="${r.id}" title="Delete rule">×</button>
+          </div>`
+            )
+            .join("")
+        : `<div class="empty-state">No Auto-Tick rules bound yet. Link Steps, LearnKata Study minutes, Protein, or Calories above.</div>`;
     }
   }
 
@@ -3012,6 +3072,20 @@
       try { await navigator.clipboard.writeText(url); toast("Shortcut endpoint URL copied ✓"); } catch (_) { toast(url); }
     });
 
+    $("ingest-copy-url-btn")?.addEventListener("click", async () => {
+      const url = $("ingest-webhook-url")?.textContent || "";
+      if (!url) return;
+      try { await navigator.clipboard.writeText(url); toast("Automation Webhook URL copied ✓"); } catch (_) { toast(url); }
+    });
+
+    document.addEventListener("click", async (e) => {
+      const copyBtn = e.target.closest("[data-copy-json]");
+      if (!copyBtn) return;
+      const jsonText = copyBtn.getAttribute("data-copy-json") || "";
+      if (!jsonText) return;
+      try { await navigator.clipboard.writeText(jsonText); toast("JSON template copied ✓"); } catch (_) { toast(jsonText); }
+    });
+
     $("cp-test-btn")?.addEventListener("click", async () => {
       const tok = $("cp-token-input")?.value?.trim() || "你的專屬密鑰";
       try {
@@ -3055,6 +3129,99 @@
         toast("Tailored advice generated ✓");
       } catch (err) { toast(err.message); }
       finally { btn.disabled = false; btn.textContent = "Advise on Latest"; }
+    });
+
+    const AT_DEFAULTS = () => ({
+      steps: 7000,
+      study_min: 60,
+      protein_g: Number(state.data?.settings?.protein_goal || 140),
+      calories_under: Number(state.data?.settings?.calorie_goal || 2100),
+    });
+
+    $("at-metric-select")?.addEventListener("change", () => {
+      const m = $("at-metric-select").value;
+      const defs = AT_DEFAULTS();
+      if ($("at-threshold-input") && defs[m] != null) {
+        $("at-threshold-input").value = String(defs[m]);
+      }
+    });
+
+    $("auto-tick-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const metric = $("at-metric-select")?.value || "steps";
+      const threshold = Number($("at-threshold-input")?.value || 0);
+      const habit_id = Number($("at-habit-select")?.value || 0);
+      if (!habit_id || !(threshold > 0)) return toast("Select a routine and enter a valid target");
+      const hObj = (state.data?.habits || []).find((h) => Number(h.id) === habit_id);
+      const snap = cloneData(state.data);
+      const tempId = nextTempId();
+      if (state.data) {
+        if (!Array.isArray(state.data.auto_tick_rules)) state.data.auto_tick_rules = [];
+        state.data.auto_tick_rules.push({
+          id: tempId,
+          metric,
+          threshold,
+          habit_id,
+          habit_title: hObj?.title || "Routine",
+          enabled: true,
+          last_notified_date: "",
+        });
+        persistLocalState(state.data);
+        renderSentinelSection(state.data);
+      }
+      toast("Auto-Tick rule bound ✓");
+      api("/api/integrations/auto-tick-rules?lite=1", {
+        method: "POST",
+        body: JSON.stringify({ metric, threshold, habit_id, enabled: true }),
+      })
+        .then((res) => {
+          if (state.data && res?.rule) {
+            state.data.auto_tick_rules = (state.data.auto_tick_rules || []).map((r) => (r.id === tempId ? res.rule : r));
+            persistLocalState(state.data);
+            renderSentinelSection(state.data);
+          }
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; persistLocalState(snap); renderSentinelSection(snap); }
+          toast(err.message);
+        });
+    });
+
+    $("auto-tick-rules-list")?.addEventListener("click", (e) => {
+      const togBtn = e.target.closest("[data-at-toggle]");
+      if (togBtn) {
+        const id = Number(togBtn.dataset.atToggle);
+        const snap = cloneData(state.data);
+        const rule = (state.data?.auto_tick_rules || []).find((r) => Number(r.id) === id);
+        if (!rule) return;
+        const nextEnabled = !rule.enabled;
+        rule.enabled = nextEnabled;
+        persistLocalState(state.data);
+        renderSentinelSection(state.data);
+        api(`/api/integrations/auto-tick-rules/${id}?lite=1`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: nextEnabled }),
+        }).catch((err) => {
+          if (snap) { state.data = snap; persistLocalState(snap); renderSentinelSection(snap); }
+          toast(err.message);
+        });
+        return;
+      }
+      const delBtn = e.target.closest("[data-at-del]");
+      if (delBtn) {
+        const id = Number(delBtn.dataset.atDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.auto_tick_rules = (state.data.auto_tick_rules || []).filter((r) => Number(r.id) !== id);
+          persistLocalState(state.data);
+          renderSentinelSection(state.data);
+        }
+        toast("Auto-Tick rule removed");
+        api(`/api/integrations/auto-tick-rules/${id}?lite=1`, { method: "DELETE" }).catch((err) => {
+          if (snap) { state.data = snap; persistLocalState(snap); renderSentinelSection(snap); }
+          toast(err.message);
+        });
+      }
     });
 
     // Schedule mode & nav
@@ -4766,16 +4933,108 @@
       });
     }
 
+    let pendingChatImage = "";
+
+    function setPendingChatImage(dataUrl, label = "Image ready for Jarvis Vision") {
+      pendingChatImage = dataUrl || "";
+      const prev = $("chat-img-preview");
+      const thumb = $("chat-img-thumb");
+      const meta = $("chat-img-meta");
+      if (!prev) return;
+      if (pendingChatImage) {
+        if (thumb) thumb.src = pendingChatImage;
+        if (meta) meta.textContent = label;
+        prev.style.display = "flex";
+      } else {
+        if (thumb) thumb.src = "";
+        prev.style.display = "none";
+      }
+    }
+
+    async function compressChatImage(file) {
+      return new Promise((resolve, reject) => {
+        const objUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const maxDim = 1280;
+            let w = img.naturalWidth || img.width;
+            let h = img.naturalHeight || img.height;
+            if (w > maxDim || h > maxDim) {
+              const scale = maxDim / Math.max(w, h);
+              w = Math.round(w * scale);
+              h = Math.round(h * scale);
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0, w, h);
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.84);
+            URL.revokeObjectURL(objUrl);
+            resolve({ dataUrl, label: `${file.name || "Screenshot"} (${w}×${h})` });
+          } catch (err) {
+            URL.revokeObjectURL(objUrl);
+            reject(err);
+          }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objUrl);
+          const reader = new FileReader();
+          reader.onload = () => resolve({ dataUrl: String(reader.result || ""), label: file.name || "Image" });
+          reader.onerror = () => reject(new Error("Could not read image"));
+          reader.readAsDataURL(file);
+        };
+        img.src = objUrl;
+      });
+    }
+
+    async function handleChatImageFile(file) {
+      if (!file || !file.type.startsWith("image/")) return;
+      try {
+        const out = await compressChatImage(file);
+        if (out.dataUrl && out.dataUrl.startsWith("data:image/")) {
+          setPendingChatImage(out.dataUrl, out.label);
+        }
+      } catch (err) {
+        toast(err.message || "Could not attach image");
+      }
+    }
+
+    $("chat-img-btn")?.addEventListener("click", () => $("chat-img-input")?.click());
+    $("chat-img-input")?.addEventListener("change", async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await handleChatImageFile(f);
+      e.target.value = "";
+    });
+    $("chat-img-clear")?.addEventListener("click", () => setPendingChatImage(""));
+
+    $("coach-modal")?.addEventListener("paste", async (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of items) {
+        if (item.type && item.type.startsWith("image/")) {
+          e.preventDefault();
+          const f = item.getAsFile();
+          if (f) await handleChatImageFile(f);
+          break;
+        }
+      }
+    });
+
     $("coach-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       if (state.sending) return;
       const text = $("coach-input").value.trim();
-      if (!text) return;
+      const imgData = pendingChatImage;
+      if (!text && !imgData) return;
+      const displayText = text || "Analyze this screenshot / photo.";
       const activeRoom = state.chatRoom || "coach";
       state.sending = true;
       $("coach-send").disabled = true;
       $("coach-input").value = "";
-      const uMsg = { role: "user", content: text };
+      setPendingChatImage("");
+      const uMsg = { role: "user", content: displayText, image_data: imgData };
       if (!Array.isArray(state.chatCache[activeRoom])) state.chatCache[activeRoom] = [];
       state.chatCache[activeRoom].push(uMsg);
       appendMsg(uMsg);
@@ -4789,7 +5048,7 @@
       try {
         const res = await api("/api/chat", {
           method: "POST",
-          body: JSON.stringify({ date: state.date, message: text, room: activeRoom }),
+          body: JSON.stringify({ date: state.date, message: displayText, room: activeRoom, image_data: imgData }),
         });
         typingEl.remove();
         if (res.assistant_message) {

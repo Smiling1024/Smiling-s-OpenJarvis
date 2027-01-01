@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20270101_v10">
+  <link rel="stylesheet" href="/static/styles.css?v=20270101_v11">
 </head>
 <body class="app-locked">
   <!-- Minimalist 0.8s Boot-Up Opening Splash -->
@@ -429,7 +429,10 @@
         <article class="card">
           <div class="card-head">
             <div><h2 class="card-title">Calories, Macros &amp; Water</h2><div id="nut-meta" class="card-sub tabular">0 / 2100 kcal</div></div>
-            <span id="water-badge" class="badge badge-blue tabular">0 ml</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span id="activity-badge" class="badge tabular" style="display:none;">0 steps · 0 kcal</span>
+              <span id="water-badge" class="badge badge-blue tabular">0 ml</span>
+            </div>
           </div>
           <div class="meter-track"><div id="cal-fill" class="meter-fill" style="width:0%;background:var(--amber);"></div></div>
           <div class="macros-bars">
@@ -566,7 +569,7 @@
             <div>
               <div class="section-label" style="margin-bottom:2px;">MS Graph OAuth2 · 15-Min Poller</div>
               <h2 class="card-title">Microsoft Email Sentinel</h2>
-              <div id="sen-status-sub" class="card-sub">Watches grades, programme changes, timetable shifts &amp; deadlines (Mail.Read · Mail.Send · User.Read)</div>
+              <div id="sen-status-sub" class="card-sub">Watches grades, programme changes, timetable shifts &amp; deadlines (Mail.Read · Mail.Send · Files.Read · User.Read)</div>
             </div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               <span id="sen-graph-badge" class="badge">MS Graph: Off</span>
@@ -682,6 +685,84 @@
               <button id="cp-test-btn" class="btn-ghost" type="button" style="font-size:0.76rem;">Send Test Companion Page</button>
             </div>
           </div>
+        </article>
+
+        <!-- Universal Shortcuts & Automation Guide -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">iPhone &amp; iPad Apple Shortcuts</div>
+              <h2 class="card-title">Shortcuts &amp; Automation Guide</h2>
+              <div class="card-sub">Universal JSON Webhook for Health, CaloMei, Octopus / AlipayHK, LearnKata &amp; Social Lite (02:00 AM HKT rollover)</div>
+            </div>
+            <button id="ingest-copy-url-btn" class="btn-accent" type="button">Copy Webhook URL</button>
+          </div>
+          <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.75rem;color:var(--text-muted);margin-bottom:12px;">
+            <div><strong>POST Endpoint:</strong> <code id="ingest-webhook-url" style="color:var(--text-secondary);word-break:break-all;"></code></div>
+            <div style="margin-top:4px;">Headers: <code>Content-Type: application/json</code> · Uses the same Companion Token saved above.</div>
+          </div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(240px, 1fr));gap:10px;">
+            <div class="shortcut-guide-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:0.8rem;">Octopus / AlipayHK (Expense)</strong>
+                <button class="pill" type="button" data-copy-json='{"type":"expense","amount":15.5,"category":"Necessities","note":"Octopus MTR"}' style="font-size:0.68rem;padding:2px 8px;">Copy</button>
+              </div>
+              <code class="shortcut-code">{"type": "expense", "amount": 15.5, "category": "Necessities", "note": "Octopus MTR"}</code>
+            </div>
+            <div class="shortcut-guide-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:0.8rem;">Apple Health / CaloMei</strong>
+                <button class="pill" type="button" data-copy-json='{"type":"health","steps":8500,"active_kcal":420,"sleep_hours":7.5,"protein_g":135,"calories":2100}' style="font-size:0.68rem;padding:2px 8px;">Copy</button>
+              </div>
+              <code class="shortcut-code">{"type": "health", "steps": 8500, "active_kcal": 420, "sleep_hours": 7.5, "protein_g": 135, "calories": 2100}</code>
+            </div>
+            <div class="shortcut-guide-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:0.8rem;">LearnKata Timer (Study)</strong>
+                <button class="pill" type="button" data-copy-json='{"type":"study","minutes":45,"subject":"LearnKata"}' style="font-size:0.68rem;padding:2px 8px;">Copy</button>
+              </div>
+              <code class="shortcut-code">{"type": "study", "minutes": 45, "subject": "LearnKata"}</code>
+            </div>
+            <div class="shortcut-guide-item">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong style="font-size:0.8rem;">Social Lite (Routine Tick)</strong>
+                <button class="pill" type="button" data-copy-json='{"type":"habit","name":"Screen Time Goal"}' style="font-size:0.68rem;padding:2px 8px;">Copy</button>
+              </div>
+              <code class="shortcut-code">{"type": "habit", "name": "Screen Time Goal"}</code>
+            </div>
+          </div>
+        </article>
+
+        <!-- Smart Auto-Tick Habit Rules + Push Notification Engine -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">Closed-Loop Webhook → Routine → Web Push</div>
+              <h2 class="card-title">Auto-Tick Habit Rules</h2>
+              <div class="card-sub">Automatically check off Routines &amp; push a completion alert to your iPhone/iPad when incoming Shortcut metrics hit targets (02:00 AM HKT daily reset)</div>
+            </div>
+          </div>
+          <form id="auto-tick-form" style="display:grid;grid-template-columns:repeat(auto-fit, minmax(140px, 1fr));gap:8px;align-items:end;margin-bottom:12px;">
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Incoming Metric</div>
+              <select id="at-metric-select" class="select input-full">
+                <option value="steps">Steps ≥ Threshold</option>
+                <option value="study_min">Study / LearnKata Minutes ≥</option>
+                <option value="protein_g">Protein Intake (g) ≥</option>
+                <option value="calories_under">Calories ≤ TDEE Target (kcal)</option>
+              </select>
+            </div>
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Target</div>
+              <input id="at-threshold-input" class="input input-full tabular" type="number" min="1" step="any" value="7000" required>
+            </div>
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Auto-Tick Routine</div>
+              <select id="at-habit-select" class="select input-full" required></select>
+            </div>
+            <button id="at-add-btn" class="btn-primary" type="submit">+ Bind Rule</button>
+          </form>
+          <div id="auto-tick-rules-list" class="day-plan-list"></div>
         </article>
 
         <!-- Public Website Watcher (Web Sentinel · 2h) -->
@@ -1007,8 +1088,20 @@
       <div id="companion-live-banner" class="companion-banner" style="display:none;"></div>
       <div id="coach-messages" class="sheet-messages"></div>
       <div id="coach-room-pills" style="padding:0 16px 8px;display:flex;gap:6px;flex-wrap:wrap;"></div>
+      <div id="chat-img-preview" class="chat-img-preview" style="display:none;">
+        <img id="chat-img-thumb" src="" alt="Attached image">
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:0.78rem;font-weight:500;color:var(--text);">Screenshot / Photo Ready</div>
+          <div id="chat-img-meta" style="font-size:0.7rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Jarvis can inspect this image</div>
+        </div>
+        <button id="chat-img-clear" class="icon-btn" type="button" title="Remove image" style="width:28px;height:28px;">×</button>
+      </div>
       <form id="coach-form" class="sheet-composer">
-        <input id="coach-input" class="input" style="flex:1;" type="text" placeholder="Type or tap mic in EN / 繁中…" autocomplete="off">
+        <input id="chat-img-input" type="file" accept="image/*" style="display:none;">
+        <button id="chat-img-btn" class="icon-btn" type="button" title="Attach or paste screenshot/photo" aria-label="Attach screenshot or image">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+        </button>
+        <input id="coach-input" class="input" style="flex:1;" type="text" placeholder="Ask anything, paste screenshot, or log in EN / 繁中…" autocomplete="off">
         <button id="mic-btn" class="icon-btn mic-btn" type="button" aria-label="Voice input"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg></button>
         <button id="coach-send" class="btn-primary" type="submit">Send</button>
       </form>
@@ -1399,6 +1492,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20270101_v11"></script>
+  <script src="/static/app.js?v=20270101_v13"></script>
 </body>
 </html>
