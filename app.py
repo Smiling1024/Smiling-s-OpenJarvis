@@ -10,19 +10,24 @@ import os
 import re
 import secrets
 import time
+import urllib.parse
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from coach import (
+    MS_GRAPH_SCOPES,
+    advise_on_companion_capture,
     analyze_reading_page,
     call_openjarvis_coach,
+    check_watched_site,
+    exchange_ms_graph_oauth_code,
     generate_habit_advice,
     generate_habit_levelup_suggestion,
     generate_health_insight,
@@ -31,8 +36,11 @@ from coach import (
     generate_smart_day_plan,
     generate_workout_progression_advice,
     get_openjarvis_status,
+    polish_email_with_openjarvis,
     process_email_record,
     run_email_sentinel_cycle,
+    run_web_watcher_cycle,
+    send_ms_graph_email,
     send_web_push_to_all,
 )
 from db import (
@@ -43,15 +51,18 @@ from db import (
     get_exercise_progression,
     get_finance_snapshot,
     get_habit_detail,
+    get_latest_companion_capture,
     get_practice_progression,
     get_progress,
     get_schedule_range,
     get_sentinel_config_raw,
     get_sentinel_state,
     get_today_snapshot,
+    get_watched_sites,
     infer_habit_log_category,
     init_db,
     save_chat_message,
+    save_companion_capture,
     search_lapse_lessons,
 )
 
@@ -109,7 +120,15 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 @app.middleware("http")
 async def auth_gate(request: Request, call_next):
     path = request.url.path
-    if path.startswith("/api/") and path not in {"/api/health", "/api/auth/login", "/api/auth/logout", "/api/auth/me"}:
+    public_api_paths = {
+        "/api/health",
+        "/api/auth/login",
+        "/api/auth/logout",
+        "/api/auth/me",
+        "/api/companion-text",
+        "/api/ms-graph/oauth/callback",
+    }
+    if path.startswith("/api/") and path not in public_api_paths:
         token = request.cookies.get(COOKIE_NAME)
         if not token:
             auth_hdr = request.headers.get("authorization", "")
@@ -124,15 +143,22 @@ _sentinel_task: asyncio.Task[Any] | None = None
 
 
 async def _sentinel_loop() -> None:
-    last_poll = 0.0
+    last_email_poll = 0.0
+    last_web_poll = 0.0
     while True:
         try:
             with get_conn() as conn:
                 st = get_sentinel_state(conn)
+                has_watched = bool(
+                    conn.execute("SELECT 1 FROM watched_sites WHERE enabled = 1 LIMIT 1").fetchone()
+                )
             now_mono = time.monotonic()
-            if st["enabled"] and st["ms_graph_connected"] and (now_mono - last_poll >= 900 or last_poll == 0.0):
-                last_poll = now_mono
+            if st["enabled"] and st["ms_graph_connected"] and (now_mono - last_email_poll >= 900 or last_email_poll == 0.0):
+                last_email_poll = now_mono
                 await asyncio.to_thread(run_email_sentinel_cycle)
+            if has_watched and (now_mono - last_web_poll >= 7200 or last_web_poll == 0.0):
+                last_web_poll = now_mono
+                await asyncio.to_thread(run_web_watcher_cycle)
         except Exception:
             pass
         await asyncio.sleep(60)
@@ -1058,7 +1084,50 @@ class SentinelConfigUpdate(BaseModel):
     ms_graph_access_token: str | None = None
     ms_graph_refresh_token: str | None = None
     ms_graph_client_id: str | None = None
+    ms_graph_client_secret: str | None = None
     ms_graph_tenant_id: str | None = None
+    companion_token: str | None = None
+    date: str | None = None
+
+
+class PolishEmailRequest(BaseModel):
+    context: str = Field(default="", max_length=6000)
+    draft: str = Field(default="", max_length=6000)
+    tone: Literal[
+        "formal_academic",
+        "professional",
+        "professional_business",
+        "semi_formal",
+        "polite_semiformal",
+        "casual",
+        "concise_friendly",
+    ] = "formal_academic"
+    recipient: str = Field(default="", max_length=200)
+    subject: str = Field(default="", max_length=240)
+    style_profile: str = Field(default="", max_length=1200)
+    sample_replies: str = Field(default="", max_length=3000)
+
+
+class AssistantStyleUpdate(BaseModel):
+    personal_writing_style: str = Field(default="", max_length=1200)
+    personal_sample_replies: str = Field(default="", max_length=3000)
+    date: str | None = None
+
+
+class SendEmailRequest(BaseModel):
+    to: str = Field(min_length=3, max_length=500)
+    subject: str = Field(min_length=1, max_length=240)
+    body: str = Field(min_length=1, max_length=20000)
+
+
+class CompanionAdviseRequest(BaseModel):
+    date: str | None = None
+    save_to_chat: bool = True
+
+
+class WatchedSiteCreate(BaseModel):
+    name: str = Field(default="", max_length=140)
+    url: str = Field(min_length=8, max_length=1500)
     date: str | None = None
 
 
@@ -1083,6 +1152,39 @@ class SampleEmailTest(BaseModel):
     sender: str = Field(default="Academic Registry <noreply@university.edu>", max_length=160)
     body_preview: str = Field(min_length=1, max_length=2000)
     date: str | None = None
+
+
+def _resolve_oauth_redirect_uri(request: Request) -> str:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    if "trycloudflare.com" in host or "onrender.com" in host:
+        proto = "https"
+    return f"{proto}://{host}/api/ms-graph/oauth/callback"
+
+
+def _make_oauth_state(redirect_uri: str) -> str:
+    exp = int(time.time()) + 600
+    nonce = secrets.token_hex(8)
+    raw = json.dumps({"exp": exp, "nonce": nonce, "r": redirect_uri}, separators=(",", ":"))
+    b64 = urllib.parse.quote(raw, safe="")
+    sig = hmac.new(SESSION_SECRET, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_oauth_state(state_str: str) -> str | None:
+    if not state_str or "." not in state_str:
+        return None
+    b64, sig = state_str.rsplit(".", 1)
+    expected = hmac.new(SESSION_SECRET, b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        data = json.loads(urllib.parse.unquote(b64))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return str(data.get("r") or "")
+    except Exception:
+        return None
 
 
 @app.get("/api/push/vapid-public-key")
@@ -1139,21 +1241,263 @@ def sentinel_save_config(payload: SentinelConfigUpdate) -> dict[str, Any]:
         for key, val in (
             ("ms_graph_client_id", payload.ms_graph_client_id),
             ("ms_graph_tenant_id", payload.ms_graph_tenant_id),
+            ("companion_token", payload.companion_token),
         ):
             if val is not None:
+                cleaned = val.strip()
+                if key == "ms_graph_tenant_id" and not cleaned:
+                    cleaned = "common"
+                if key == "companion_token" and not cleaned:
+                    continue
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    (key, val.strip()),
+                    (key, cleaned),
                 )
         for secret_key, val in (
             ("ms_graph_access_token", payload.ms_graph_access_token),
             ("ms_graph_refresh_token", payload.ms_graph_refresh_token),
+            ("ms_graph_client_secret", payload.ms_graph_client_secret),
         ):
             if val is not None and val.strip() and not val.strip().startswith("••"):
                 conn.execute(
                     "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (secret_key, val.strip()),
                 )
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.put("/api/assistant/style")
+def assistant_save_style(payload: AssistantStyleUpdate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    with get_conn() as conn:
+        for k, v in (
+            ("personal_writing_style", payload.personal_writing_style.strip()),
+            ("personal_sample_replies", payload.personal_sample_replies.strip()),
+        ):
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (k, v),
+            )
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.get("/api/ms-graph/oauth/start")
+def ms_graph_oauth_start(request: Request) -> dict[str, Any]:
+    with get_conn() as conn:
+        raw = get_sentinel_config_raw(conn)
+    client_id = (raw.get("ms_graph_client_id") or "").strip()
+    tenant = (raw.get("ms_graph_tenant_id") or "common").strip() or "common"
+    if not client_id:
+        raise HTTPException(status_code=400, detail="Please enter and save your Azure Client ID first.")
+    redirect_uri = _resolve_oauth_redirect_uri(request)
+    state = _make_oauth_state(redirect_uri)
+    params = urllib.parse.urlencode({
+        "client_id": client_id,
+        "response_type": "code",
+        "redirect_uri": redirect_uri,
+        "response_mode": "query",
+        "scope": MS_GRAPH_SCOPES,
+        "state": state,
+        "prompt": "select_account",
+    })
+    auth_url = f"https://login.microsoftonline.com/{urllib.parse.quote(tenant)}/oauth2/v2.0/authorize?{params}"
+    return {"ok": True, "auth_url": auth_url, "redirect_uri": redirect_uri}
+
+
+@app.get("/api/ms-graph/oauth/callback")
+async def ms_graph_oauth_callback(
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+    error_description: str = Query(default=""),
+):
+    if error:
+        msg = urllib.parse.quote(f"{error}: {error_description}"[:160])
+        return RedirectResponse(url=f"/?tab=assistant&sub=email&oauth=error&msg={msg}", status_code=302)
+    redirect_uri = _verify_oauth_state(state)
+    if not redirect_uri or not code.strip():
+        msg = urllib.parse.quote("Invalid or expired OAuth state.")
+        return RedirectResponse(url=f"/?tab=assistant&sub=email&oauth=error&msg={msg}", status_code=302)
+    try:
+        res = await asyncio.to_thread(exchange_ms_graph_oauth_code, code.strip(), redirect_uri)
+        who = urllib.parse.quote(res.get("user_email") or res.get("user_name") or "Connected")
+        return RedirectResponse(url=f"/?tab=assistant&sub=email&oauth=success&who={who}", status_code=302)
+    except Exception as exc:  # noqa: BLE001
+        msg = urllib.parse.quote(str(exc)[:160])
+        return RedirectResponse(url=f"/?tab=assistant&sub=email&oauth=error&msg={msg}", status_code=302)
+
+
+@app.post("/api/ms-graph/disconnect")
+def ms_graph_disconnect(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        for k in ("ms_graph_access_token", "ms_graph_refresh_token", "ms_graph_user_email", "ms_graph_user_name"):
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, '') ON CONFLICT(key) DO UPDATE SET value = ''",
+                (k,),
+            )
+    return {"ok": True, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/polish-email")
+async def api_polish_email(payload: PolishEmailRequest) -> dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(
+            polish_email_with_openjarvis,
+            payload.context,
+            payload.draft,
+            payload.tone,
+            payload.recipient,
+            payload.subject,
+            payload.style_profile,
+            payload.sample_replies,
+        )
+        return {"ok": True, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Polisher error: {exc}") from exc
+
+
+@app.post("/api/send-email")
+async def api_send_email(payload: SendEmailRequest) -> dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(send_ms_graph_email, payload.to, payload.subject, payload.body)
+        return res
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/companion-text")
+async def api_companion_text(
+    request: Request,
+    token: str = Query(default=""),
+) -> dict[str, Any]:
+    supplied = (token or request.headers.get("x-companion-token") or "").strip()
+    cookie_tok = request.cookies.get(COOKIE_NAME)
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+    expected_tok = (raw_cfg.get("companion_token") or os.environ.get("COMPANION_TOKEN") or "你的專屬密鑰").strip()
+    valid_token = bool(supplied) and (
+        hmac.compare_digest(supplied.encode("utf-8"), expected_tok.encode("utf-8"))
+        or hmac.compare_digest(supplied.encode("utf-8"), APP_PASSWORD.encode("utf-8"))
+    )
+    if not valid_token and not _verify_session_token(cookie_tok):
+        raise HTTPException(status_code=401, detail="Invalid companion token")
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    data: dict[str, Any] = {}
+    if "application/json" in ctype:
+        try:
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+    else:
+        try:
+            form = await request.form()
+            data = dict(form)
+        except Exception:
+            raw_bytes = await request.body()
+            raw_str = raw_bytes.decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw_str)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = {"page_text": raw_str}
+
+    title = str(data.get("title") or data.get("page_title") or "Shared Page")
+    url = str(data.get("url") or data.get("page_url") or "")
+    page_text = str(data.get("page_text") or data.get("text") or data.get("content") or "")
+    if not page_text.strip() and not url.strip() and not title.strip():
+        raise HTTPException(status_code=400, detail="Empty companion capture")
+    cap = save_companion_capture(title, url, page_text)
+    return {"ok": True, "capture": cap}
+
+
+@app.get("/api/companion-latest")
+def api_companion_latest() -> dict[str, Any]:
+    with get_conn() as conn:
+        cap = get_latest_companion_capture(conn)
+    return {"ok": True, "capture": cap}
+
+
+@app.post("/api/companion/{capture_id}/advise")
+async def api_companion_advise(capture_id: int, payload: CompanionAdviseRequest) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    try:
+        res = await asyncio.to_thread(advise_on_companion_capture, capture_id, ds)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"Companion advice error: {exc}") from exc
+
+    saved_msg = None
+    if payload.save_to_chat and res.get("advice"):
+        cap = res["capture"]
+        header = f"📄 **Companion Loaded:** {cap.get('title') or 'Shared Page'}"
+        if cap.get("url"):
+            header += f"\n🔗 {cap['url']}"
+        saved_msg = save_chat_message(ds, "assistant", f"{header}\n\n{res['advice']}", [])
+    return {"ok": True, **res, "assistant_message": saved_msg}
+
+
+@app.get("/api/watcher")
+def api_watcher_list() -> dict[str, Any]:
+    with get_conn() as conn:
+        return {"ok": True, "sites": get_watched_sites(conn), "sentinel": get_sentinel_state(conn)}
+
+
+@app.post("/api/watcher")
+async def api_watcher_add(payload: WatchedSiteCreate) -> dict[str, Any]:
+    ds = validate_date(payload.date)
+    url = payload.url.strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+    name = payload.name.strip()[:140]
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO watched_sites (name, url, enabled, last_status) VALUES (?, ?, 1, 'Pending')",
+            (name, url),
+        )
+        site_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if site_id > 0:
+        try:
+            await asyncio.to_thread(check_watched_site, site_id)
+        except Exception as exc:
+            with get_conn() as conn:
+                conn.execute("UPDATE watched_sites SET last_status = ? WHERE id = ?", (f"Init error: {str(exc)[:80]}", site_id))
+    return {"ok": True, "id": site_id, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/watcher/{site_id}/check")
+async def api_watcher_check_one(site_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    try:
+        res = await asyncio.to_thread(check_watched_site, site_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"Watcher check error: {exc}") from exc
+    return {"ok": True, "result": res, "today": get_today_snapshot(ds)}
+
+
+@app.post("/api/watcher/check-all")
+async def api_watcher_check_all(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    res = await asyncio.to_thread(run_web_watcher_cycle)
+    return {**res, "today": get_today_snapshot(ds)}
+
+
+@app.delete("/api/watcher/{site_id}")
+def api_watcher_delete(site_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM watched_sites WHERE id = ?", (site_id,))
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
@@ -1767,6 +2111,32 @@ def download_coach_fix_zip() -> FileResponse:
         zip_path,
         media_type="application/zip",
         filename="jarvis-coach-fix.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/jarvis-coach-v2.zip")
+def download_coach_v2_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-coach-v2.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-coach-v2.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/jarvis-final-release.zip")
+def download_final_release_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-final-release.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-final-release.zip",
         headers={"Cache-Control": "no-store"},
     )
 
