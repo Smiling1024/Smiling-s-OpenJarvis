@@ -519,14 +519,14 @@ input[type="range"].os-slider::-webkit-slider-thumb {
 }
 .emoji-btn.active { border-color: var(--accent); background: var(--accent-soft); }
 
-/* ---- 6-Item Compact Bottom Navigation Bar ---- */
+/* ---- 7-Item Compact Bottom Navigation Bar ---- */
 
 .bottom-nav {
   position: fixed;
   left: 50%;
   bottom: calc(12px + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);
-  width: min(640px, calc(100vw - 16px));
+  width: min(680px, calc(100vw - 14px));
   height: 62px;
   padding: 0 6px;
   border-radius: 22px;
@@ -535,7 +535,7 @@ input[type="range"].os-slider::-webkit-slider-thumb {
   -webkit-backdrop-filter: blur(22px);
   border: 1px solid var(--border-strong);
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) 64px repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr)) 58px repeat(3, minmax(0, 1fr));
   align-items: center;
   z-index: 60;
 }
@@ -547,13 +547,14 @@ input[type="range"].os-slider::-webkit-slider-thumb {
   justify-content: center;
   gap: 2px;
   padding: 0 2px;
-  font-size: 0.64rem;
+  font-size: 0.62rem;
   font-weight: 500;
   color: var(--text-muted);
   height: 48px;
   border-radius: 14px;
   transition: color 160ms var(--ease);
   white-space: nowrap;
+  overflow: hidden;
 }
 .bnav-btn.active { color: var(--text); }
 
@@ -582,11 +583,11 @@ input[type="range"].os-slider::-webkit-slider-thumb {
 
 @media (max-width: 440px) {
   .bottom-nav {
-    grid-template-columns: repeat(3, minmax(0, 1fr)) 54px repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr)) 48px repeat(3, minmax(0, 1fr));
     padding: 0 4px;
   }
-  .bnav-btn { font-size: 0.59rem; }
-  .coach-fab { width: 46px; height: 46px; }
+  .bnav-btn { font-size: 0.55rem; }
+  .coach-fab { width: 44px; height: 44px; }
 }
 
 /* ---- Modals & Coach Sheet ---- */
@@ -1385,6 +1386,49 @@ details.analytics-details summary::-webkit-details-marker { display: none; }
 .email-alert-card.cat-programme { border-left-color: #7A98B3; }
 .email-alert-card.cat-schedule { border-left-color: #B58A4A; }
 .email-alert-card.cat-deadline { border-left-color: #A65252; }
+.email-alert-card.cat-website { border-left-color: #7A98B3; }
+
+.ep-tone-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(75, 155, 126, 0.45);
+}
+
+.companion-banner {
+  padding: 10px 14px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.companion-banner a {
+  color: #9BBAD6;
+  text-decoration: none;
+}
+
+body.companion-mode .app-container,
+body.companion-mode .bottom-nav {
+  display: none !important;
+}
+body.companion-mode #coach-modal.modal-backdrop {
+  padding: 0;
+  background: var(--bg);
+}
+body.companion-mode #coach-modal .coach-sheet {
+  width: 100%;
+  max-width: 100%;
+  height: 100dvh;
+  max-height: 100dvh;
+  border-radius: 0;
+  border: none;
+}
+body.companion-mode #coach-close-btn {
+  display: none;
+}
 
 
 

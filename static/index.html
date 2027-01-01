@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/styles.css?v=20270101_v3">
 </head>
 <body>
   <!-- Password Login Gate -->
@@ -307,122 +307,67 @@
       </article>
     </section>
 
-    <!-- 4. MORE TAB (Health, Study & Practice, Mood/Sleep, Web Copilot, Monthly Review) -->
-    <section id="view-more" class="view">
+    <!-- 4. GYM TAB (Workouts & Calories/Macros) -->
+    <section id="tab-gym" class="view">
       <div class="plan-topbar">
-        <div class="segmented" style="flex-wrap:wrap;">
-          <button class="seg-btn active" type="button" data-more-sub="health">Health &amp; Coach</button>
-          <button class="seg-btn" type="button" data-more-sub="practice">Study &amp; Practice</button>
-          <button class="seg-btn" type="button" data-more-sub="wellbeing">Mood &amp; Sleep</button>
-          <button class="seg-btn" type="button" data-more-sub="copilot">Integrations &amp; Reader</button>
-          <button class="seg-btn" type="button" data-more-sub="analytics">Analytics</button>
-          <button class="seg-btn" type="button" data-more-sub="review">Monthly Review</button>
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" type="button" data-gym-sub="workouts">Workouts (PPL &amp; Volume)</button>
+          <button class="seg-btn" type="button" data-gym-sub="macros">Calories &amp; Macros</button>
         </div>
-      </div>
-
-      <!-- More: Health -->
-      <div id="more-health" class="more-sub">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <div class="cal-nav">
             <button id="health-date-prev" class="icon-btn" type="button" aria-label="Previous day"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m15 18-6-6 6-6"/></svg></button>
-            <span id="health-date-lbl" class="cal-title tabular" style="min-width:120px;">Today</span>
+            <span id="health-date-lbl" class="cal-title tabular" style="min-width:110px;">Today</span>
             <button id="health-date-next" class="icon-btn" type="button" aria-label="Next day"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 18 6-6-6-6"/></svg></button>
           </div>
           <div style="display:flex;align-items:center;gap:6px;">
             <span class="section-label" style="margin:0;">Body Weight</span>
-            <input id="bw-input" class="input tabular" type="number" step="0.1" min="25" max="350" placeholder="kg" style="width:78px;height:34px;">
+            <input id="bw-input" class="input tabular" type="number" step="0.1" min="25" max="350" placeholder="kg" style="width:74px;height:34px;">
             <button id="bw-save-btn" class="btn-ghost" type="button">Save</button>
           </div>
         </div>
+      </div>
 
+      <!-- Gym Sub-tab 1: Workouts (PPL & Volume) -->
+      <div id="gym-workouts" class="gym-sub">
         <article class="card" style="margin-bottom:16px;">
           <div class="card-head">
-            <div><div class="section-label" style="margin-bottom:4px;">AI Health Insight</div><h2 id="hi-headline" class="card-title">Nutrition &amp; Recovery Analysis</h2></div>
-            <button id="health-insight-btn" class="btn-accent" type="button">Analyze Health</button>
+            <div><h2 class="card-title">Gym Logger (PPL)</h2><div id="wo-meta" class="card-sub tabular">0 sets · 0 kg</div></div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;" id="split-pills"></div>
           </div>
-          <div id="hi-body" class="card-sub" style="font-size:0.86rem;color:var(--text-secondary);line-height:1.55;">Tap Analyze Health for personalized macro and recovery guidance.</div>
+
+          <!-- Interactive PPL Bulk Split Editor -->
+          <div id="ppl-editor" class="ppl-editor" style="display:none;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+              <strong id="ppl-editor-title" style="font-size:0.88rem;">Push Day</strong>
+              <div style="display:flex;gap:6px;">
+                <button id="ppl-add-row-btn" class="btn-ghost" type="button" style="height:28px;font-size:0.74rem;">+ Row</button>
+                <button id="ppl-close-btn" class="icon-btn" type="button" style="width:28px;height:28px;">×</button>
+              </div>
+            </div>
+            <div id="ppl-editor-rows" class="ppl-rows"></div>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap;">
+              <button id="ppl-save-tpl-btn" class="btn-ghost" type="button" style="height:32px;font-size:0.78rem;">Save Template</button>
+              <button id="ppl-log-all-btn" class="btn-primary" type="button" style="height:32px;font-size:0.78rem;">Log Entire Workout</button>
+            </div>
+          </div>
+
+          <div id="workouts-list" class="day-plan-list" style="margin-bottom:12px;"></div>
+          <form id="workout-form" style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--border);">
+            <input id="wo-ex" class="input input-full" type="text" placeholder="Quick Single Exercise (e.g. Bench Press)" required>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:6px;">
+              <input id="wo-sets" class="input tabular" type="number" min="1" value="3" placeholder="Sets" required>
+              <input id="wo-reps" class="input tabular" type="number" min="1" value="10" placeholder="Reps" required>
+              <input id="wo-kg" class="input tabular" type="number" min="0" step="0.5" value="60" placeholder="kg" required>
+              <button class="btn-primary" type="submit">Log</button>
+            </div>
+          </form>
         </article>
 
-        <div class="two-col">
-          <article class="card">
-            <div class="card-head">
-              <div><h2 class="card-title">Gym Logger (PPL)</h2><div id="wo-meta" class="card-sub tabular">0 sets · 0 kg</div></div>
-              <div style="display:flex;gap:5px;flex-wrap:wrap;" id="split-pills"></div>
-            </div>
-
-            <!-- Interactive PPL Bulk Split Editor -->
-            <div id="ppl-editor" class="ppl-editor" style="display:none;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
-                <strong id="ppl-editor-title" style="font-size:0.88rem;">Push Day</strong>
-                <div style="display:flex;gap:6px;">
-                  <button id="ppl-add-row-btn" class="btn-ghost" type="button" style="height:28px;font-size:0.74rem;">+ Row</button>
-                  <button id="ppl-close-btn" class="icon-btn" type="button" style="width:28px;height:28px;">×</button>
-                </div>
-              </div>
-              <div id="ppl-editor-rows" class="ppl-rows"></div>
-              <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap;">
-                <button id="ppl-save-tpl-btn" class="btn-ghost" type="button" style="height:32px;font-size:0.78rem;">Save Template</button>
-                <button id="ppl-log-all-btn" class="btn-primary" type="button" style="height:32px;font-size:0.78rem;">Log Entire Workout</button>
-              </div>
-            </div>
-
-            <div id="workouts-list" class="day-plan-list" style="margin-bottom:12px;"></div>
-            <form id="workout-form" style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--border);">
-              <input id="wo-ex" class="input input-full" type="text" placeholder="Quick Single Exercise (e.g. Bench Press)" required>
-              <div style="display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:6px;">
-                <input id="wo-sets" class="input tabular" type="number" min="1" value="3" placeholder="Sets" required>
-                <input id="wo-reps" class="input tabular" type="number" min="1" value="10" placeholder="Reps" required>
-                <input id="wo-kg" class="input tabular" type="number" min="0" step="0.5" value="60" placeholder="kg" required>
-                <button class="btn-primary" type="submit">Log</button>
-              </div>
-            </form>
-          </article>
-
-          <article class="card">
-            <div class="card-head">
-              <div><h2 class="card-title">Nutrition &amp; Macros</h2><div id="nut-meta" class="card-sub tabular">0 / 2100 kcal</div></div>
-              <span id="water-badge" class="badge badge-blue tabular">0 ml</span>
-            </div>
-            <div class="meter-track"><div id="cal-fill" class="meter-fill" style="width:0%;background:var(--amber);"></div></div>
-            <div class="macros-bars">
-              <div class="macro-item">
-                <div class="macro-item-top"><span>Protein</span><span id="mp-val" class="tabular">0/140g</span></div>
-                <div class="meter-track" style="margin:0;height:5px;"><div id="mp-fill" class="meter-fill" style="width:0%;background:var(--accent);"></div></div>
-              </div>
-              <div class="macro-item">
-                <div class="macro-item-top"><span>Carbs</span><span id="mc-val" class="tabular">0/230g</span></div>
-                <div class="meter-track" style="margin:0;height:5px;"><div id="mc-fill" class="meter-fill" style="width:0%;background:var(--amber);"></div></div>
-              </div>
-              <div class="macro-item">
-                <div class="macro-item-top"><span>Fat</span><span id="mf-val" class="tabular">0/68g</span></div>
-                <div class="meter-track" style="margin:0;height:5px;"><div id="mf-fill" class="meter-fill" style="width:0%;background:var(--rose);"></div></div>
-              </div>
-            </div>
-            <div class="meter-track"><div id="water-fill" class="meter-fill" style="width:0%;background:var(--blue);"></div></div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
-              <button class="pill tabular" type="button" data-water="250">+250 ml</button>
-              <button class="pill tabular" type="button" data-water="500">+500 ml</button>
-              <button class="pill tabular" type="button" data-water="750">+750 ml</button>
-            </div>
-            <div id="meals-list" class="day-plan-list" style="margin-bottom:10px;"></div>
-            <form id="nutrition-form" style="display:flex;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid var(--border);">
-              <div class="section-label" style="margin:0;">+ Log Food / Macros</div>
-              <input id="nut-name" class="input input-full" type="text" placeholder="Food Name (e.g. Chicken Breast & Rice)" required>
-              <div style="display:grid;grid-template-columns:repeat(4, minmax(0, 1fr)) auto;gap:6px;align-items:end;">
-                <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Protein (g)</div><input id="nut-p" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
-                <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Carbs (g)</div><input id="nut-c" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
-                <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Fats (g)</div><input id="nut-f" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
-                <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Calories</div><input id="nut-cal" class="input input-full tabular" type="number" min="0" placeholder="kcal" required></div>
-                <button id="nut-save-btn" class="btn-primary" type="submit">Save</button>
-              </div>
-            </form>
-          </article>
-        </div>
-
-        <!-- Exercise Weight Progression & Smart Overload Coach -->
-        <article class="card" style="margin-top:16px;">
+        <!-- Exercise Weight Progression & Smart Overload Targets -->
+        <article class="card">
           <div class="card-head">
-            <div><h2 class="card-title">Exercise Weight Progression</h2><div class="card-sub">Progressive overload history &amp; smart next targets</div></div>
+            <div><h2 class="card-title">Exercise Weight Progression</h2><div class="card-sub">Progressive overload history &amp; smart next-session targets</div></div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <select id="ex-select" class="select" style="height:34px;min-width:170px;"></select>
               <button id="wo-ai-btn" class="btn-accent" type="button">AI Progression</button>
@@ -440,8 +385,323 @@
         </article>
       </div>
 
+      <!-- Gym Sub-tab 2: Calories & Macros -->
+      <div id="gym-macros" class="gym-sub" style="display:none;">
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div><div class="section-label" style="margin-bottom:4px;">AI Health Insight</div><h2 id="hi-headline" class="card-title">Nutrition &amp; Recovery Analysis</h2></div>
+            <button id="health-insight-btn" class="btn-accent" type="button">Analyze Health</button>
+          </div>
+          <div id="hi-body" class="card-sub" style="font-size:0.86rem;color:var(--text-secondary);line-height:1.55;">Tap Analyze Health for personalized macro and recovery guidance.</div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div><h2 class="card-title">Calories, Macros &amp; Water</h2><div id="nut-meta" class="card-sub tabular">0 / 2100 kcal</div></div>
+            <span id="water-badge" class="badge badge-blue tabular">0 ml</span>
+          </div>
+          <div class="meter-track"><div id="cal-fill" class="meter-fill" style="width:0%;background:var(--amber);"></div></div>
+          <div class="macros-bars">
+            <div class="macro-item">
+              <div class="macro-item-top"><span>Protein</span><span id="mp-val" class="tabular">0/140g</span></div>
+              <div class="meter-track" style="margin:0;height:5px;"><div id="mp-fill" class="meter-fill" style="width:0%;background:var(--accent);"></div></div>
+            </div>
+            <div class="macro-item">
+              <div class="macro-item-top"><span>Carbs</span><span id="mc-val" class="tabular">0/230g</span></div>
+              <div class="meter-track" style="margin:0;height:5px;"><div id="mc-fill" class="meter-fill" style="width:0%;background:var(--amber);"></div></div>
+            </div>
+            <div class="macro-item">
+              <div class="macro-item-top"><span>Fat</span><span id="mf-val" class="tabular">0/68g</span></div>
+              <div class="meter-track" style="margin:0;height:5px;"><div id="mf-fill" class="meter-fill" style="width:0%;background:var(--rose);"></div></div>
+            </div>
+          </div>
+          <div class="meter-track"><div id="water-fill" class="meter-fill" style="width:0%;background:var(--blue);"></div></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px;">
+            <button class="pill tabular" type="button" data-water="250">+250 ml</button>
+            <button class="pill tabular" type="button" data-water="500">+500 ml</button>
+            <button class="pill tabular" type="button" data-water="750">+750 ml</button>
+          </div>
+          <div id="meals-list" class="day-plan-list" style="margin-bottom:10px;"></div>
+          <form id="nutrition-form" style="display:flex;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid var(--border);">
+            <div class="section-label" style="margin:0;">+ Log Food / Macros</div>
+            <input id="nut-name" class="input input-full" type="text" placeholder="Food Name (e.g. Chicken Breast &amp; Rice)" required>
+            <div style="display:grid;grid-template-columns:repeat(4, minmax(0, 1fr)) auto;gap:6px;align-items:end;">
+              <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Protein (g)</div><input id="nut-p" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
+              <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Carbs (g)</div><input id="nut-c" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
+              <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Fats (g)</div><input id="nut-f" class="input input-full tabular" type="number" min="0" step="0.5" placeholder="0"></div>
+              <div><div style="font-size:0.66rem;color:var(--text-muted);margin-bottom:3px;">Calories</div><input id="nut-cal" class="input input-full tabular" type="number" min="0" placeholder="kcal" required></div>
+              <button id="nut-save-btn" class="btn-primary" type="submit">Save</button>
+            </div>
+          </form>
+        </article>
+      </div>
+    </section>
+
+    <!-- 5. ASSISTANT TAB (Personalized Email Copilot & Web Companion/Watcher) -->
+    <section id="tab-assistant" class="view">
+      <div class="plan-topbar">
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" type="button" data-asst-sub="email">Personalized Email &amp; Reply Copilot</button>
+          <button class="seg-btn" type="button" data-asst-sub="web">Web Companion &amp; Watcher</button>
+        </div>
+      </div>
+
+      <!-- Assistant Sub-tab 1: Personalized Email & Reply Copilot + Email Sentinel -->
+      <div id="asst-email" class="asst-sub">
+        <!-- My Personal Style & Tone Profile -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">Voice &amp; Tone Memory</div>
+              <h2 class="card-title">My Personal Style &amp; Tone Profile</h2>
+              <div class="card-sub">Save how you naturally write or paste past replies so Jarvis sounds just like you</div>
+            </div>
+            <button id="asst-style-save-btn" class="btn-primary" type="button">Save Style</button>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Preferred Writing Style &amp; Persona</div>
+              <input id="asst-style-input" class="input input-full" type="text" placeholder="e.g., Polite Hong Kong university student, concise &amp; direct, respectful without sounding robotic">
+            </div>
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Sample Replies (Optional — paste 1–2 messages you wrote before)</div>
+              <textarea id="asst-samples-input" class="textarea input-full" rows="3" placeholder="e.g., Dear Prof. Chan, Thank you for your helpful feedback. I have updated Section 2 accordingly..."></textarea>
+            </div>
+          </div>
+        </article>
+
+        <!-- AI Email Polisher & Approved Sender -->
+        <article id="email-polisher-card" class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">AI Rewriter + Human-Approved Send</div>
+              <h2 class="card-title">Personalized Email &amp; Reply Copilot</h2>
+              <div class="card-sub">Matches your personal voice + formality, fixes grammar, and sends only when approved</div>
+            </div>
+            <span id="ep-send-status" class="badge">Explicit Approval Required</span>
+          </div>
+
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Incoming Email / Message Context (Optional)</div>
+              <textarea id="ep-context" class="textarea input-full" rows="2" placeholder="Paste the email/message you received here…"></textarea>
+            </div>
+            <div>
+              <div class="section-label" style="margin-bottom:4px;">Your Rough / Informal Draft</div>
+              <textarea id="ep-draft" class="textarea input-full" rows="3" placeholder="e.g. hi prof, sorry i miss class today bc sick, can i submit hw tmr? thx"></textarea>
+            </div>
+            <div>
+              <div class="section-label" style="margin-bottom:6px;">Formality Level</div>
+              <div id="ep-tones" style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="pill ep-tone-pill active" type="button" data-ep-tone="formal_academic">Formal Academic</button>
+                <button class="pill ep-tone-pill" type="button" data-ep-tone="professional">Professional</button>
+                <button class="pill ep-tone-pill" type="button" data-ep-tone="semi_formal">Semi-Formal</button>
+                <button class="pill ep-tone-pill" type="button" data-ep-tone="casual">Casual</button>
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="ep-polish-btn" class="btn-accent" type="button">Polish &amp; Rewrite</button>
+              <button id="ep-clear-btn" class="btn-ghost" type="button">Clear</button>
+            </div>
+
+            <div id="ep-tips-box" class="briefing-strip" style="display:none;margin-top:2px;"></div>
+
+            <div style="padding-top:10px;border-top:1px solid var(--border);display:flex;flex-direction:column;gap:8px;">
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                <div>
+                  <div class="section-label" style="margin-bottom:4px;">To</div>
+                  <input id="ep-to" class="input input-full" type="text" placeholder="professor@university.edu">
+                </div>
+                <div>
+                  <div class="section-label" style="margin-bottom:4px;">Subject</div>
+                  <input id="ep-subject" class="input input-full" type="text" placeholder="Email subject line">
+                </div>
+              </div>
+              <div>
+                <div class="section-label" style="margin-bottom:4px;">Final Email Body (Editable before sending)</div>
+                <textarea id="ep-body" class="textarea input-full" rows="6" placeholder="Polished email will appear here — review &amp; edit freely before approving send…"></textarea>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <button id="ep-copy-btn" class="btn-ghost" type="button">Copy Body</button>
+                <button id="ep-send-btn" class="btn-primary" type="button">Approve &amp; Send</button>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Microsoft Email Sentinel (15-min poller) & Grade/Programme Alerts -->
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">MS Graph OAuth2 · 15-Min Poller</div>
+              <h2 class="card-title">Microsoft Email Sentinel</h2>
+              <div id="sen-status-sub" class="card-sub">Watches grades, programme changes, timetable shifts &amp; deadlines (Mail.Read · Mail.Send · User.Read)</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <span id="sen-graph-badge" class="badge">MS Graph: Off</span>
+              <span id="sen-user-badge" class="badge" style="display:none;"></span>
+              <span id="sen-push-badge" class="badge">Web Push: 0 devices</span>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;">
+            <div>
+              <div style="font-size:0.86rem;font-weight:600;">Native iPad / Browser Push Notifications</div>
+              <div id="sen-push-sub" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">VAPID keys auto-generated · On iPad Safari, add to Home Screen first</div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="sen-push-enable-btn" class="btn-accent" type="button">Enable Push Notifications</button>
+              <button id="sen-push-test-btn" class="btn-ghost" type="button">Test Push</button>
+            </div>
+          </div>
+
+          <form id="sentinel-config-form" style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;">
+            <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);cursor:pointer;">
+              <span style="font-size:0.86rem;font-weight:500;">Enable 15-minute Background Email Sentinel</span>
+              <input id="sen-enabled" type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);">
+            </label>
+            <div style="display:grid;grid-template-columns:1fr 1fr 140px;gap:8px;">
+              <div>
+                <div class="section-label" style="margin-bottom:4px;">Azure Client ID</div>
+                <input id="sen-graph-cid" class="input input-full" type="text" placeholder="Application (client) ID">
+              </div>
+              <div>
+                <div class="section-label" style="margin-bottom:4px;">Azure Client Secret</div>
+                <input id="sen-graph-secret" class="input input-full" type="password" placeholder="Client secret value (optional for public app)" autocomplete="off">
+              </div>
+              <div>
+                <div class="section-label" style="margin-bottom:4px;">Tenant ID</div>
+                <input id="sen-graph-tenant" class="input input-full" type="text" value="common" placeholder="common">
+              </div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.74rem;color:var(--text-muted);">
+              <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Redirect URI: <code id="sen-oauth-redirect" style="color:var(--text-secondary);"></code></span>
+              <button id="sen-copy-redirect-btn" class="pill" type="button" style="font-size:0.7rem;padding:2px 8px;">Copy URI</button>
+            </div>
+            <details style="padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);">
+              <summary style="cursor:pointer;font-size:0.78rem;color:var(--text-secondary);">Manual Token Fallback (Optional)</summary>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px;">
+                <div>
+                  <div class="section-label" style="margin-bottom:4px;">MS Graph Access Token</div>
+                  <input id="sen-graph-token" class="input input-full" type="password" placeholder="Paste Graph token" autocomplete="off">
+                </div>
+                <div>
+                  <div class="section-label" style="margin-bottom:4px;">MS Refresh Token</div>
+                  <input id="sen-graph-refresh" class="input input-full" type="password" placeholder="OAuth2 refresh token" autocomplete="off">
+                </div>
+              </div>
+            </details>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn-primary" type="submit">Save Config</button>
+                <button id="sen-oauth-connect-btn" class="btn-accent" type="button">Connect Microsoft Account</button>
+                <button id="sen-oauth-disconnect-btn" class="btn-ghost" type="button" style="display:none;">Disconnect</button>
+                <button id="sen-scan-btn" class="btn-ghost" type="button">Scan Inbox Now</button>
+              </div>
+              <span id="sen-last-run" style="font-size:0.74rem;color:var(--text-muted);" class="tabular">Last check: Never</span>
+            </div>
+          </form>
+
+          <details style="padding-top:10px;border-top:1px solid var(--border);margin-bottom:12px;">
+            <summary style="cursor:pointer;font-size:0.82rem;color:var(--text-secondary);font-weight:500;">Test AI Academic Alert Filter (Sample Email)</summary>
+            <form id="sen-sample-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+              <input id="sen-sample-subj" class="input input-full" type="text" placeholder="Subject (e.g. COMP3211 Final Grade Released / Class Cancelled)" required>
+              <textarea id="sen-sample-body" class="textarea input-full" rows="2" placeholder="Email body snippet…" required></textarea>
+              <button id="sen-sample-btn" class="btn-ghost" type="submit" style="align-self:flex-start;">Evaluate with OpenJarvis</button>
+            </form>
+          </details>
+
+          <div class="section-label" style="margin-bottom:8px;">Grade &amp; Programme Alerts</div>
+          <div id="sen-alerts-list" class="day-plan-list"></div>
+        </article>
+      </div>
+
+      <!-- Assistant Sub-tab 2: Web Companion & Public Website Watcher -->
+      <div id="asst-web" class="asst-sub" style="display:none;">
+        <!-- Live Page-Companion Viewer + Safari Shortcut Setup -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">iPad Safari Shortcut · 3s Live Sync</div>
+              <h2 class="card-title">Live Page Companion</h2>
+              <div class="card-sub">View pages pushed silently from Safari &amp; get advice tailored to your live state</div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="cp-advise-now-btn" class="btn-ghost" type="button">Advise on Latest</button>
+              <a class="btn-accent" href="/?companion=1" style="text-decoration:none;">Open Slide-Over View</a>
+            </div>
+          </div>
+          <div id="asst-companion-viewer" class="vault-item" style="margin-bottom:12px;">
+            <div class="empty-state">No Safari page captured yet. Send one via Shortcut or click "Send Test Companion Page".</div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;padding-top:10px;border-top:1px solid var(--border);">
+            <div style="display:grid;grid-template-columns:1fr auto auto;gap:8px;align-items:end;">
+              <div>
+                <div class="section-label" style="margin-bottom:4px;">Companion Token</div>
+                <input id="cp-token-input" class="input input-full" type="text" value="你的專屬密鑰" placeholder="你的專屬密鑰">
+              </div>
+              <button id="cp-token-save-btn" class="btn-ghost" type="button">Save Token</button>
+              <button id="cp-copy-shortcut-btn" class="btn-ghost" type="button">Copy Shortcut URL</button>
+            </div>
+            <div style="padding:10px 12px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.75rem;color:var(--text-muted);line-height:1.55;">
+              <div><strong>POST Endpoint:</strong> <code id="cp-shortcut-url" style="color:var(--text-secondary);word-break:break-all;"></code></div>
+              <div><strong>JSON Body:</strong> <code>{"title": "Page Name", "url": "Page URL", "page_text": "Article Text"}</code></div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;">
+              <button id="cp-test-btn" class="btn-ghost" type="button" style="font-size:0.76rem;">Send Test Companion Page</button>
+            </div>
+          </div>
+        </article>
+
+        <!-- Public Website Watcher (Web Sentinel · 2h) -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">Web Sentinel · Checks Every 2 Hours</div>
+              <h2 class="card-title">Public Website Watcher</h2>
+              <div id="ww-status-sub" class="card-sub">Monitors course pages &amp; public announcements via hash diff + OpenJarvis summary</div>
+            </div>
+            <button id="ww-check-all-btn" class="btn-ghost" type="button">Check All Now</button>
+          </div>
+          <form id="ww-add-form" style="display:grid;grid-template-columns:160px 1fr auto;gap:8px;margin-bottom:12px;">
+            <input id="ww-name" class="input" type="text" placeholder="Label (e.g. Registry)">
+            <input id="ww-url" class="input" type="url" placeholder="https://example.edu/announcements" required>
+            <button id="ww-add-btn" class="btn-primary" type="submit">+ Watch URL</button>
+          </form>
+          <div id="ww-list" class="day-plan-list"></div>
+        </article>
+
+        <!-- Webpage Reading & URL Copilot -->
+        <article class="card" style="margin-bottom:16px;">
+          <div class="card-head">
+            <div><h2 class="card-title">Webpage Reading Copilot</h2><div class="card-sub">Analyze any URL or long text in 繁體中文 &amp; convert takeaways to tasks</div></div>
+          </div>
+          <form id="copilot-form" style="display:flex;flex-direction:column;gap:10px;">
+            <input id="cp-url" class="input input-full" type="url" placeholder="https://… (optional URL)">
+            <textarea id="cp-text" class="textarea input-full" rows="4" placeholder="Or paste long article / notes here…"></textarea>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <input id="cp-question" class="input" style="flex:1 1 220px;" type="text" value="請幫我摘要重點，並告訴我對我而言最好的解決方案。">
+              <button id="cp-btn" class="btn-primary" type="submit">Analyze</button>
+            </div>
+          </form>
+        </article>
+        <div id="copilot-results" style="display:flex;flex-direction:column;gap:12px;"></div>
+      </div>
+    </section>
+
+    <!-- 6. MORE TAB (Mood & Sleep, Study & Skill Practice, Monthly Review, Experience Vault) -->
+    <section id="view-more" class="view">
+      <div class="plan-topbar">
+        <div class="segmented" style="flex-wrap:wrap;">
+          <button class="seg-btn active" type="button" data-more-sub="wellbeing">Mood &amp; Sleep</button>
+          <button class="seg-btn" type="button" data-more-sub="practice">Study &amp; Skill Practice</button>
+          <button class="seg-btn" type="button" data-more-sub="review">Monthly Review</button>
+          <button class="seg-btn" type="button" data-more-sub="vault">Experience Vault</button>
+        </div>
+      </div>
+
       <!-- More: Mood & Sleep -->
-      <div id="more-wellbeing" class="more-sub" style="display:none;">
+      <div id="more-wellbeing" class="more-sub">
         <div class="two-col">
           <article class="card">
             <div class="card-head">
@@ -494,118 +754,7 @@
         </div>
       </div>
 
-      <!-- More: Integrations & Webpage Reading Copilot -->
-      <div id="more-copilot" class="more-sub" style="display:none;">
-        <article class="card" style="margin-bottom:16px;">
-          <div class="card-head">
-            <div>
-              <div class="section-label" style="margin-bottom:2px;">Background 15-Min Poller</div>
-              <h2 class="card-title">Smart Email Sentinel</h2>
-              <div id="sen-status-sub" class="card-sub">Watches MS Graph emails for grades, programme changes, timetable shifts &amp; deadlines</div>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <span id="sen-graph-badge" class="badge">MS Graph: Off</span>
-              <span id="sen-push-badge" class="badge">Web Push: 0 devices</span>
-            </div>
-          </div>
-
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 14px;border-radius:10px;background:var(--bg);border:1px solid var(--border);margin-bottom:12px;">
-            <div>
-              <div style="font-size:0.86rem;font-weight:600;">Native iPad / Browser Push Notifications</div>
-              <div id="sen-push-sub" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">VAPID keys auto-generated in SQLite · On iPad Safari, add to Home Screen first</div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button id="sen-push-enable-btn" class="btn-accent" type="button">Enable iPad / Browser Push Notifications</button>
-              <button id="sen-push-test-btn" class="btn-ghost" type="button">Test Push</button>
-            </div>
-          </div>
-
-          <form id="sentinel-config-form" style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px;">
-            <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:10px;background:var(--bg);border:1px solid var(--border);cursor:pointer;">
-              <span style="font-size:0.86rem;font-weight:500;">Enable 15-minute Background Email Sentinel</span>
-              <input id="sen-enabled" type="checkbox" style="width:18px;height:18px;accent-color:var(--accent);">
-            </label>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              <div>
-                <div class="section-label" style="margin-bottom:4px;">MS Graph Access Token</div>
-                <input id="sen-graph-token" class="input input-full" type="password" placeholder="Paste Graph Mail.Read token (stored locally)" autocomplete="off">
-              </div>
-              <div>
-                <div class="section-label" style="margin-bottom:4px;">MS Refresh Token (Optional)</div>
-                <input id="sen-graph-refresh" class="input input-full" type="password" placeholder="OAuth2 refresh token" autocomplete="off">
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-              <div>
-                <div class="section-label" style="margin-bottom:4px;">MS Client ID (Optional)</div>
-                <input id="sen-graph-cid" class="input input-full" type="text" placeholder="Azure App Client ID">
-              </div>
-              <div>
-                <div class="section-label" style="margin-bottom:4px;">MS Tenant ID</div>
-                <input id="sen-graph-tenant" class="input input-full" type="text" value="common" placeholder="common">
-              </div>
-            </div>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;">
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button class="btn-primary" type="submit">Save Integrations</button>
-                <button id="sen-scan-btn" class="btn-ghost" type="button">Scan Inbox Now</button>
-              </div>
-              <span id="sen-last-run" style="font-size:0.74rem;color:var(--text-muted);" class="tabular">Last check: Never</span>
-            </div>
-          </form>
-
-          <details style="padding-top:10px;border-top:1px solid var(--border);margin-bottom:12px;">
-            <summary style="cursor:pointer;font-size:0.82rem;color:var(--text-secondary);font-weight:500;">Test AI Academic Alert Filter (Sample Email)</summary>
-            <form id="sen-sample-form" style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
-              <input id="sen-sample-subj" class="input input-full" type="text" placeholder="Subject (e.g. COMP3211 Final Grade Released / Class Cancelled)" required>
-              <textarea id="sen-sample-body" class="textarea input-full" rows="2" placeholder="Email body snippet…" required></textarea>
-              <button id="sen-sample-btn" class="btn-ghost" type="submit" style="align-self:flex-start;">Evaluate with OpenJarvis</button>
-            </form>
-          </details>
-
-          <div class="section-label" style="margin-bottom:8px;">Matched Academic &amp; Programme Alerts</div>
-          <div id="sen-alerts-list" class="day-plan-list"></div>
-        </article>
-
-        <article class="card" style="margin-bottom:16px;">
-          <div class="card-head">
-            <div><h2 class="card-title">Webpage Reading Copilot</h2><div class="card-sub">Analyze any URL or long text in 繁體中文 &amp; convert takeaways to tasks</div></div>
-          </div>
-          <form id="copilot-form" style="display:flex;flex-direction:column;gap:10px;">
-            <input id="cp-url" class="input input-full" type="url" placeholder="https://… (optional URL)">
-            <textarea id="cp-text" class="textarea input-full" rows="4" placeholder="Or paste long article / notes here…"></textarea>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <input id="cp-question" class="input" style="flex:1 1 220px;" type="text" value="請幫我摘要重點，並告訴我對我而言最好的解決方案。">
-              <button id="cp-btn" class="btn-primary" type="submit">Analyze</button>
-            </div>
-          </form>
-        </article>
-        <div id="copilot-results" style="display:flex;flex-direction:column;gap:12px;"></div>
-      </div>
-
-      <!-- More: Collapsible Analytics Summary -->
-      <div id="more-analytics" class="more-sub" style="display:none;">
-        <details class="card analytics-details" open>
-          <summary>
-            <div>
-              <h2 class="card-title">Habit &amp; Consistency Summary</h2>
-              <div class="card-sub">30-day heatmap &amp; 7-day completion bar chart</div>
-            </div>
-            <span id="more-7d-avg" class="badge badge-accent tabular">0% avg</span>
-          </summary>
-          <div class="habit-analytics-grid" style="margin-top:16px;">
-            <div>
-              <div class="section-label">30-Day Habit Heatmap</div>
-              <div id="more-heatmap" class="hm-30-grid"></div>
-            </div>
-            <div>
-              <div class="section-label">7-Day Completion Rate</div>
-              <div id="more-bar7" class="bar7-wrap"></div>
-            </div>
-          </div>
-        </details>
-      </div>
-      <!-- More: Study & Selectable Practice Progression -->
+      <!-- More: Study & Skill Practice Progression -->
       <div id="more-practice" class="more-sub" style="display:none;">
         <div class="two-col">
           <article class="card">
@@ -685,7 +834,7 @@
 
         <div id="mr-domains-grid" class="two-col" style="margin-bottom:16px;"></div>
 
-        <article class="card" style="margin-bottom:16px;">
+        <article class="card">
           <div class="card-head">
             <div>
               <h2 class="card-title">Next Month Actionable Recommendations</h2>
@@ -694,7 +843,10 @@
           </div>
           <div id="mr-recs-list" class="day-plan-list"></div>
         </article>
+      </div>
 
+      <!-- More: Experience Vault -->
+      <div id="more-vault" class="more-sub" style="display:none;">
         <article class="card">
           <div class="card-head">
             <div>
@@ -713,31 +865,35 @@
     </section>
   </main>
 
-  <!-- 6-Item Compact Bottom Navigation Bar -->
+  <!-- 7-Item Compact Bottom Navigation Bar -->
   <nav class="bottom-nav" aria-label="Primary navigation">
     <button class="bnav-btn active" type="button" data-tab="dashboard">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 9.5 12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
       <span>Dashboard</span>
     </button>
     <button class="bnav-btn" type="button" data-tab="plan">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
       <span>Plan</span>
     </button>
-    <button class="bnav-btn" type="button" data-tab="finance">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12h.01M18 12h.01"/></svg>
-      <span>Finance</span>
+    <button class="bnav-btn" type="button" data-tab="gym">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M6.5 6.5v11M17.5 6.5v11M3 9v6M21 9v6M6.5 12h11"/></svg>
+      <span>Gym</span>
     </button>
     <div class="coach-fab-wrap">
       <button id="open-coach-btn" class="coach-fab" type="button" aria-label="Open AI Coach">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
       </button>
     </div>
-    <button class="bnav-btn" type="button" id="open-quicklog-btn">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
-      <span>Quick Log</span>
+    <button class="bnav-btn" type="button" data-tab="assistant">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+      <span>Assistant</span>
+    </button>
+    <button class="bnav-btn" type="button" data-tab="finance">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 12h.01M18 12h.01"/></svg>
+      <span>Finance</span>
     </button>
     <button class="bnav-btn" type="button" data-tab="more">
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>
       <span>More</span>
     </button>
   </nav>
@@ -747,17 +903,23 @@
     <div class="modal coach-sheet">
       <div class="sheet-head">
         <div>
-          <strong style="font-size:0.96rem;">Jarvis Coach</strong>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-size:0.96rem;">Jarvis Coach</strong>
+            <span id="companion-poll-badge" class="badge" style="font-size:0.66rem;padding:2px 7px;display:none;">Companion · 3s</span>
+          </div>
           <div id="coach-status" style="font-size:0.74rem;color:var(--text-muted);">Voice Mic · TTS · Auto-Scheduling</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
+          <a id="companion-exit-btn" href="/" class="btn-ghost" style="display:none;height:30px;padding:0 9px;font-size:0.72rem;text-decoration:none;">Full App</a>
           <button id="tts-btn" class="icon-btn tts-btn" type="button" title="Toggle voice reply (TTS)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg></button>
           <button id="lang-btn" class="btn-ghost" type="button" style="height:32px;padding:0 9px;font-size:0.72rem;">中/EN</button>
-          <button class="icon-btn" type="button" data-close="coach-modal">×</button>
+          <button id="coach-close-btn" class="icon-btn" type="button" data-close="coach-modal">×</button>
         </div>
       </div>
+      <div id="companion-live-banner" class="companion-banner" style="display:none;"></div>
       <div id="coach-messages" class="sheet-messages"></div>
       <div style="padding:0 16px 8px;display:flex;gap:6px;flex-wrap:wrap;">
+        <button id="open-quicklog-btn" class="pill" type="button">+ Quick Log</button>
         <button class="pill" type="button" data-coach-prompt="Plan my week around gym and study">Plan my week</button>
         <button class="pill" type="button" data-coach-prompt="Feeling energy 8/10 after 7.5h sleep, finished morning routine, and ate 600 kcal lunch">Multi-log EN</button>
         <button class="pill" type="button" data-coach-prompt="剛喝了500ml水，練完胸推3組10下60公斤">繁中快速記錄</button>
@@ -1144,6 +1306,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20270101_v3"></script>
 </body>
 </html>

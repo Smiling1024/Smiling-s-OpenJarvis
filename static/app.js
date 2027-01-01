@@ -43,7 +43,9 @@
     tab: "dashboard",
     planSub: "schedule",
     calMode: "week",
-    moreSub: "health",
+    gymSub: "workouts",
+    asstSub: "email",
+    moreSub: "wellbeing",
     date: localISO(),
     data: null,
     scheduleRange: { start: "", end: "", by_date: {} },
@@ -51,6 +53,11 @@
     voiceLang: "zh-TW",
     ttsEnabled: localStorage.getItem("lr_tts") === "1",
     recognition: null,
+    companionMode: new URLSearchParams(window.location.search).get("companion") === "1",
+    companionLastId: 0,
+    companionPollTimer: null,
+    companionBusy: false,
+    epTone: "formal_academic",
   };
 
   function toast(msg, delay = 0) {
@@ -103,18 +110,32 @@
   }
 
   /* ---- Navigation ---- */
-  function setTab(tab) {
+  function switchTab(tab) {
     state.tab = tab;
+    const sectionId = tab === "gym" ? "tab-gym" : tab === "assistant" ? "tab-assistant" : `view-${tab}`;
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${tab}`));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === sectionId));
     if (tab === "plan" && state.planSub === "schedule") loadScheduleRange();
   }
+  const setTab = switchTab;
 
   function setPlanSub(sub) {
     state.planSub = sub;
     document.querySelectorAll("[data-plan-sub]").forEach((b) => b.classList.toggle("active", b.dataset.planSub === sub));
     document.querySelectorAll(".plan-sub").forEach((s) => (s.style.display = s.id === `sub-${sub}` ? "block" : "none"));
     if (sub === "schedule") loadScheduleRange();
+  }
+
+  function setGymSub(sub) {
+    state.gymSub = sub;
+    document.querySelectorAll("[data-gym-sub]").forEach((b) => b.classList.toggle("active", b.dataset.gymSub === sub));
+    document.querySelectorAll(".gym-sub").forEach((s) => (s.style.display = s.id === `gym-${sub}` ? "block" : "none"));
+  }
+
+  function setAssistantSub(sub) {
+    state.asstSub = sub;
+    document.querySelectorAll("[data-asst-sub]").forEach((b) => b.classList.toggle("active", b.dataset.asstSub === sub));
+    document.querySelectorAll(".asst-sub").forEach((s) => (s.style.display = s.id === `asst-${sub}` ? "block" : "none"));
   }
 
   function setMoreSub(sub) {
@@ -124,8 +145,8 @@
   }
 
   const LOG_CAT_META = {
-    gym: { label: "Gym", moreSub: "health", focusId: "wo-ex", prompt: "Routine checked! Let's log your training volume…" },
-    nutrition: { label: "Nutrition", moreSub: "health", focusId: "nut-name", prompt: "Routine checked! Let's log your nutrition & water…" },
+    gym: { label: "Gym", tab: "gym", gymSub: "workouts", focusId: "wo-ex", prompt: "Routine checked! Let's log your training volume…" },
+    nutrition: { label: "Nutrition", tab: "gym", gymSub: "macros", focusId: "nut-name", prompt: "Routine checked! Let's log your nutrition & water…" },
     sleep: { label: "Sleep", moreSub: "wellbeing", focusId: "ci-sleep-h", prompt: "Routine checked! Let's log your sleep hours & quality…" },
     mood: { label: "Mood", moreSub: "wellbeing", focusId: "ci-journal", prompt: "Routine checked! Let's log your mood & reflection…" },
     study: { label: "Study", moreSub: "practice", focusId: "st-subj", prompt: "Routine checked! Let's log your study session…" },
@@ -151,10 +172,13 @@
     if (!cfg) return;
     toast(cfg.prompt);
     setTimeout(() => {
-      if (cfg.tab) {
-        setTab(cfg.tab);
+      if (cfg.tab === "gym") {
+        switchTab("gym");
+        if (cfg.gymSub) setGymSub(cfg.gymSub);
+      } else if (cfg.tab) {
+        switchTab(cfg.tab);
       } else {
-        setTab("more");
+        switchTab("more");
         setMoreSub(cfg.moreSub);
       }
       const target = $(cfg.focusId);
@@ -522,6 +546,7 @@
     programme: "Programme Change",
     schedule: "Timetable Shift",
     deadline: "Urgent Deadline",
+    website: "Website Update",
   };
 
   function renderEmailAlerts(data) {
@@ -541,6 +566,9 @@
         const planBtn = a.added_to_plan
           ? `<span class="badge badge-accent">Added to Plan ✓</span>`
           : `<button class="btn-ghost" type="button" data-alert-plan="${a.id}" style="height:28px;font-size:0.74rem;">+ Add to Plan</button>`;
+        const replyBtn = cat !== "website"
+          ? `<button class="btn-accent" type="button" data-alert-reply="${a.id}" style="height:28px;font-size:0.74rem;">Draft Reply</button>`
+          : "";
         return `
         <article class="email-alert-card cat-${esc(cat)}">
           <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
@@ -554,7 +582,8 @@
             <button class="icon-btn" type="button" data-alert-dismiss="${a.id}" title="Dismiss alert" style="width:26px;height:26px;font-size:0.8rem;">×</button>
           </div>
           <div style="font-size:0.82rem;color:var(--text-secondary);line-height:1.5;">${esc(a.summary)}</div>
-          <div style="display:flex;justify-content:flex-end;gap:8px;align-items:center;">
+          <div style="display:flex;justify-content:flex-end;gap:8px;align-items:center;flex-wrap:wrap;">
+            ${replyBtn}
             ${planBtn}
           </div>
         </article>`;
@@ -1453,19 +1482,78 @@
     }
   }
 
+  function renderWatchedSites(data) {
+    const listEl = $("ww-list");
+    if (!listEl) return;
+    const sites = data.watched_sites || [];
+    const sen = data.sentinel || {};
+    if ($("ww-status-sub") && sen.watcher_last_run) {
+      $("ww-status-sub").textContent = `Last 2h sweep: ${sen.watcher_last_run} · ${sen.watcher_last_status || ""}`;
+    }
+    listEl.innerHTML = sites.length
+      ? sites
+          .map((s) => {
+            const st = s.last_status || "Pending";
+            const badgeCls = st.includes("Change") ? "badge badge-amber" : st.includes("Error") ? "badge" : "badge badge-accent";
+            return `
+            <div class="vault-item">
+              <div class="vault-item-head">
+                <div style="min-width:0;">
+                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <strong style="font-size:0.86rem;">${esc(s.name || s.url)}</strong>
+                    <span class="${badgeCls}">${esc(st)}</span>
+                  </div>
+                  <div style="font-size:0.74rem;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                    <a href="${esc(s.url)}" target="_blank" rel="noopener" style="color:#9BBAD6;text-decoration:none;">${esc(s.url)}</a>
+                    ${s.last_checked_at ? ` · Checked ${esc(s.last_checked_at)}` : ""}
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;flex-shrink:0;">
+                  <button class="btn-ghost" type="button" data-ww-check="${s.id}" style="height:28px;font-size:0.74rem;">Check Now</button>
+                  <button class="icon-btn trash-btn" type="button" data-ww-del="${s.id}" title="Remove URL" style="width:28px;height:28px;">×</button>
+                </div>
+              </div>
+              ${s.last_summary ? `<div class="vault-solution">${esc(s.last_summary)}</div>` : ""}
+            </div>`;
+          })
+          .join("")
+      : `<div class="empty-state">No public URLs watched yet. Add any university notice or syllabus page above.</div>`;
+  }
+
   function renderSentinel(data) {
     const sen = data.sentinel || {};
     if ($("sen-enabled")) $("sen-enabled").checked = !!sen.enabled;
     if ($("sen-graph-cid") && !$("sen-graph-cid").value && sen.ms_graph_client_id) {
       $("sen-graph-cid").value = sen.ms_graph_client_id;
     }
+    if ($("sen-graph-secret")) {
+      $("sen-graph-secret").placeholder = sen.ms_graph_has_secret
+        ? "•••••••• (saved — leave blank to keep)"
+        : "Client secret value (optional for public app)";
+    }
     if ($("sen-graph-tenant") && sen.ms_graph_tenant_id) {
       $("sen-graph-tenant").value = sen.ms_graph_tenant_id;
+    }
+    if ($("sen-oauth-redirect")) {
+      $("sen-oauth-redirect").textContent = `${window.location.origin}/api/ms-graph/oauth/callback`;
     }
     const gb = $("sen-graph-badge");
     if (gb) {
       gb.textContent = sen.ms_graph_connected ? "MS Graph: Connected" : "MS Graph: Off";
       gb.className = sen.ms_graph_connected ? "badge badge-accent" : "badge";
+    }
+    const ub = $("sen-user-badge");
+    if (ub) {
+      const who = sen.ms_graph_user_email || sen.ms_graph_user_name || "";
+      if (who) {
+        ub.textContent = who;
+        ub.style.display = "inline-flex";
+      } else {
+        ub.style.display = "none";
+      }
+    }
+    if ($("sen-oauth-disconnect-btn")) {
+      $("sen-oauth-disconnect-btn").style.display = sen.ms_graph_connected ? "inline-flex" : "none";
     }
     const pb = $("sen-push-badge");
     const subCnt = Number(sen.push_subscriptions_count || 0);
@@ -1478,6 +1566,19 @@
         ? `Last check: ${sen.last_run} · ${sen.last_status || ""}`
         : `Status: ${sen.last_status || "Idle"}`;
     }
+    const tok = sen.companion_token || "你的專屬密鑰";
+    if ($("cp-token-input") && document.activeElement !== $("cp-token-input")) {
+      $("cp-token-input").value = tok;
+    }
+    if ($("cp-shortcut-url")) {
+      $("cp-shortcut-url").textContent = `${window.location.origin}/api/companion-text?token=${encodeURIComponent(tok)}`;
+    }
+    if ($("asst-style-input") && document.activeElement !== $("asst-style-input")) {
+      $("asst-style-input").value = sen.personal_writing_style || "";
+    }
+    if ($("asst-samples-input") && document.activeElement !== $("asst-samples-input")) {
+      $("asst-samples-input").value = sen.personal_sample_replies || "";
+    }
     const listEl = $("sen-alerts-list");
     if (listEl) {
       const alerts = data.email_alerts || [];
@@ -1486,12 +1587,13 @@
             .map(
               (a) => `
           <div class="email-alert-card cat-${esc(a.category || "deadline")}">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                 <span class="badge badge-amber">${esc(ALERT_CAT_LABELS[a.category] || a.category)}</span>
                 <strong style="font-size:0.86rem;">${esc(a.subject)}</strong>
               </div>
               <div style="display:flex;gap:6px;align-items:center;">
+                ${a.category !== "website" ? `<button class="btn-accent" type="button" data-alert-reply="${a.id}" style="height:26px;font-size:0.72rem;">Draft Reply</button>` : ""}
                 ${a.added_to_plan ? `<span class="badge badge-accent">In Plan</span>` : `<button class="btn-ghost" type="button" data-alert-plan="${a.id}" style="height:26px;font-size:0.72rem;">+ Plan</button>`}
                 <button class="icon-btn" type="button" data-alert-dismiss="${a.id}" title="Dismiss" style="width:24px;height:24px;font-size:0.76rem;">×</button>
               </div>
@@ -1504,8 +1606,30 @@
     }
   }
 
+  function renderCompanionViewer(cap) {
+    const el = $("asst-companion-viewer");
+    if (!el) return;
+    if (!cap || !cap.id) {
+      el.innerHTML = `<div class="empty-state">No Safari page captured yet. Send one via Shortcut or click "Send Test Companion Page".</div>`;
+      return;
+    }
+    const excerpt = (cap.page_text || "").slice(0, 260) + ((cap.page_text || "").length > 260 ? "…" : "");
+    el.innerHTML = `
+      <div class="vault-item-head">
+        <div style="min-width:0;">
+          <strong style="font-size:0.9rem;">📄 ${esc(cap.title || "Shared Page")}</strong>
+          ${cap.url ? `<div style="font-size:0.74rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><a href="${esc(cap.url)}" target="_blank" rel="noopener" style="color:#9BBAD6;text-decoration:none;">${esc(cap.url)}</a></div>` : ""}
+        </div>
+        <span class="badge badge-accent">${cap.ai_advice ? "Advised" : "Ready"}</span>
+      </div>
+      ${excerpt ? `<div style="font-size:0.76rem;color:var(--text-muted);line-height:1.45;">${esc(excerpt)}</div>` : ""}
+      ${cap.ai_advice ? `<div class="vault-solution" style="white-space:pre-line;">${esc(cap.ai_advice)}</div>` : `<div style="font-size:0.76rem;color:var(--text-secondary);">Click "Advise on Latest" or open Slide-Over View to generate tailored advice.</div>`}`;
+  }
+
   function renderCopilot(data) {
     renderSentinel(data);
+    renderWatchedSites(data);
+    renderCompanionViewer(data.latest_companion);
     const notes = data.reading_notes || [];
     $("copilot-results").innerHTML = notes.length
       ? notes
@@ -1685,8 +1809,10 @@
 
   /* ---- Events ---- */
   function bindEvents() {
-    document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
+    document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
     document.querySelectorAll("[data-plan-sub]").forEach((b) => b.addEventListener("click", () => setPlanSub(b.dataset.planSub)));
+    document.querySelectorAll("[data-gym-sub]").forEach((b) => b.addEventListener("click", () => setGymSub(b.dataset.gymSub)));
+    document.querySelectorAll("[data-asst-sub]").forEach((b) => b.addEventListener("click", () => setAssistantSub(b.dataset.asstSub)));
     document.querySelectorAll("[data-more-sub]").forEach((b) => b.addEventListener("click", () => setMoreSub(b.dataset.moreSub)));
 
     // Finance Events
@@ -1866,14 +1992,55 @@
         ms_graph_access_token: $("sen-graph-token")?.value?.trim() || null,
         ms_graph_refresh_token: $("sen-graph-refresh")?.value?.trim() || null,
         ms_graph_client_id: $("sen-graph-cid")?.value?.trim() || "",
+        ms_graph_client_secret: $("sen-graph-secret")?.value?.trim() || null,
         ms_graph_tenant_id: $("sen-graph-tenant")?.value?.trim() || "common",
         date: state.date,
       };
       const res = await api("/api/sentinel/config", { method: "PUT", body: JSON.stringify(payload) });
       if ($("sen-graph-token")) $("sen-graph-token").value = "";
       if ($("sen-graph-refresh")) $("sen-graph-refresh").value = "";
+      if ($("sen-graph-secret")) $("sen-graph-secret").value = "";
       if (res.today) { state.data = res.today; renderAll(res.today); }
-      toast("Integrations saved ✓");
+      toast("MS Graph settings saved ✓");
+    });
+
+    $("sen-copy-redirect-btn")?.addEventListener("click", async () => {
+      const txt = $("sen-oauth-redirect")?.textContent || `${window.location.origin}/api/ms-graph/oauth/callback`;
+      try { await navigator.clipboard.writeText(txt); toast("Redirect URI copied ✓"); } catch (_) { toast(txt); }
+    });
+
+    $("sen-oauth-connect-btn")?.addEventListener("click", async () => {
+      const btn = $("sen-oauth-connect-btn");
+      const cid = $("sen-graph-cid")?.value?.trim() || "";
+      if (!cid) { toast("Enter your Azure Client ID first"); $("sen-graph-cid")?.focus(); return; }
+      btn.disabled = true;
+      btn.textContent = "Starting OAuth2…";
+      try {
+        await api("/api/sentinel/config", {
+          method: "PUT",
+          body: JSON.stringify({
+            enabled: !!$("sen-enabled")?.checked,
+            ms_graph_client_id: cid,
+            ms_graph_client_secret: $("sen-graph-secret")?.value?.trim() || null,
+            ms_graph_tenant_id: $("sen-graph-tenant")?.value?.trim() || "common",
+            date: state.date,
+          }),
+        });
+        const res = await api("/api/ms-graph/oauth/start");
+        if (res.auth_url) window.location.href = res.auth_url;
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = "Connect Microsoft Account";
+      }
+    });
+
+    $("sen-oauth-disconnect-btn")?.addEventListener("click", async () => {
+      try {
+        const res = await api(`/api/ms-graph/disconnect?date=${encodeURIComponent(state.date)}`, { method: "POST" });
+        if (res.today) { state.data = res.today; renderAll(res.today); }
+        toast("Microsoft account disconnected");
+      } catch (err) { toast(err.message); }
     });
 
     $("sen-scan-btn")?.addEventListener("click", async () => {
@@ -1906,6 +2073,210 @@
         toast(res.is_urgent ? `Urgent Alert (${res.category}) saved ✓` : "Filtered out as non-urgent / newsletter ✓");
       } catch (err) { toast(err.message); }
       finally { btn.disabled = false; btn.textContent = "Evaluate with OpenJarvis"; }
+    });
+
+    // AI Grammar, Tone & Vocabulary Polisher + Approved Email Sender
+    document.querySelectorAll("[data-ep-tone]").forEach((pill) => {
+      pill.addEventListener("click", () => {
+        state.epTone = pill.dataset.epTone;
+        document.querySelectorAll("[data-ep-tone]").forEach((x) => x.classList.toggle("active", x === pill));
+      });
+    });
+
+    $("ep-clear-btn")?.addEventListener("click", () => {
+      ["ep-context", "ep-draft", "ep-to", "ep-subject", "ep-body"].forEach((id) => {
+        if ($(id)) $(id).value = "";
+      });
+      if ($("ep-tips-box")) { $("ep-tips-box").style.display = "none"; $("ep-tips-box").innerHTML = ""; }
+      if ($("ep-send-status")) { $("ep-send-status").textContent = "Explicit Approval Required"; $("ep-send-status").className = "badge"; }
+    });
+
+    $("asst-style-save-btn")?.addEventListener("click", async () => {
+      const btn = $("asst-style-save-btn");
+      btn.disabled = true;
+      btn.textContent = "Saving…";
+      try {
+        const res = await api("/api/assistant/style", {
+          method: "PUT",
+          body: JSON.stringify({
+            personal_writing_style: $("asst-style-input")?.value?.trim() || "",
+            personal_sample_replies: $("asst-samples-input")?.value?.trim() || "",
+            date: state.date,
+          }),
+        });
+        if (res.today) { state.data = res.today; renderAll(res.today); }
+        toast("Personal writing style & voice saved ✓");
+      } catch (err) { toast(err.message); }
+      finally { btn.disabled = false; btn.textContent = "Save Style"; }
+    });
+
+    $("ep-polish-btn")?.addEventListener("click", async () => {
+      const btn = $("ep-polish-btn");
+      const draft = $("ep-draft")?.value?.trim() || "";
+      const context = $("ep-context")?.value?.trim() || "";
+      if (!draft && !context) { toast("Paste incoming context or type a rough draft first"); return; }
+      btn.disabled = true;
+      btn.textContent = "Polishing…";
+      try {
+        const res = await api("/api/polish-email", {
+          method: "POST",
+          body: JSON.stringify({
+            context,
+            draft,
+            tone: state.epTone,
+            recipient: $("ep-to")?.value?.trim() || "",
+            subject: $("ep-subject")?.value?.trim() || "",
+            style_profile: $("asst-style-input")?.value?.trim() || "",
+            sample_replies: $("asst-samples-input")?.value?.trim() || "",
+          }),
+        });
+        if ($("ep-subject") && res.polished_subject) $("ep-subject").value = res.polished_subject;
+        if ($("ep-body")) $("ep-body").value = res.polished_body || "";
+        const tips = res.tips || [];
+        if ($("ep-tips-box")) {
+          if (tips.length) {
+            $("ep-tips-box").style.display = "block";
+            $("ep-tips-box").innerHTML = `<strong>Improvement Tips</strong><ul style="margin:6px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:4px;">${tips.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`;
+          } else {
+            $("ep-tips-box").style.display = "none";
+          }
+        }
+        toast("Polished! Review & edit before approving send ✓");
+      } catch (err) { toast(err.message); }
+      finally { btn.disabled = false; btn.textContent = "Polish & Rewrite"; }
+    });
+
+    $("ep-copy-btn")?.addEventListener("click", async () => {
+      const body = $("ep-body")?.value || "";
+      if (!body.trim()) { toast("Nothing to copy yet"); return; }
+      try { await navigator.clipboard.writeText(body); toast("Email body copied ✓"); } catch (_) { toast("Copy failed"); }
+    });
+
+    $("ep-send-btn")?.addEventListener("click", async () => {
+      const to = $("ep-to")?.value?.trim() || "";
+      const subject = $("ep-subject")?.value?.trim() || "";
+      const body = $("ep-body")?.value?.trim() || "";
+      if (!to || !subject || !body) {
+        toast("Please fill To, Subject, and Body before sending");
+        return;
+      }
+      const btn = $("ep-send-btn");
+      btn.disabled = true;
+      btn.textContent = "Sending…";
+      try {
+        const res = await api("/api/send-email", {
+          method: "POST",
+          body: JSON.stringify({ to, subject, body }),
+        });
+        if ($("ep-send-status")) {
+          $("ep-send-status").textContent = `Sent to ${(res.to || [to]).join(", ")} ✓`;
+          $("ep-send-status").className = "badge badge-accent";
+        }
+        toast("Email approved & sent via Microsoft Graph ✓");
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Approve & Send Email";
+      }
+    });
+
+    // Public Website Watcher (Web Sentinel · 2h)
+    $("ww-add-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = $("ww-add-btn");
+      const url = $("ww-url")?.value?.trim() || "";
+      const name = $("ww-name")?.value?.trim() || "";
+      if (!url) return;
+      btn.disabled = true;
+      btn.textContent = "Adding…";
+      try {
+        const res = await api("/api/watcher", { method: "POST", body: JSON.stringify({ name, url, date: state.date }) });
+        if ($("ww-name")) $("ww-name").value = "";
+        if ($("ww-url")) $("ww-url").value = "";
+        if (res.today) { state.data = res.today; renderAll(res.today); }
+        toast("URL added to 2h Website Watcher ✓");
+      } catch (err) { toast(err.message); }
+      finally { btn.disabled = false; btn.textContent = "+ Watch URL"; }
+    });
+
+    $("ww-check-all-btn")?.addEventListener("click", async () => {
+      const btn = $("ww-check-all-btn");
+      btn.disabled = true;
+      btn.textContent = "Checking…";
+      try {
+        const res = await api(`/api/watcher/check-all?date=${encodeURIComponent(state.date)}`, { method: "POST" });
+        if (res.today) { state.data = res.today; renderAll(res.today); }
+        toast(res.status || "Watcher check complete");
+      } catch (err) { toast(err.message); }
+      finally { btn.disabled = false; btn.textContent = "Check All Now"; }
+    });
+
+    // Companion Token & Safari Shortcut Setup
+    $("cp-token-save-btn")?.addEventListener("click", async () => {
+      const tok = $("cp-token-input")?.value?.trim() || "";
+      if (!tok) { toast("Token cannot be empty"); return; }
+      const res = await api("/api/sentinel/config", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: !!$("sen-enabled")?.checked,
+          companion_token: tok,
+          date: state.date,
+        }),
+      });
+      if (res.today) { state.data = res.today; renderAll(res.today); }
+      toast("Companion token saved ✓");
+    });
+
+    $("cp-copy-shortcut-btn")?.addEventListener("click", async () => {
+      const url = $("cp-shortcut-url")?.textContent || "";
+      if (!url) return;
+      try { await navigator.clipboard.writeText(url); toast("Shortcut endpoint URL copied ✓"); } catch (_) { toast(url); }
+    });
+
+    $("cp-test-btn")?.addEventListener("click", async () => {
+      const tok = $("cp-token-input")?.value?.trim() || "你的專屬密鑰";
+      try {
+        const res = await api(`/api/companion-text?token=${encodeURIComponent(tok)}`, {
+          method: "POST",
+          body: JSON.stringify({
+            title: "COMP3211 Course Announcement Test",
+            url: window.location.origin,
+            page_text: "Midterm review session moved to Friday 15:00 in LT-A. Assignment 2 deadline extended by 48 hours. Practice dynamic programming and graph shortest paths.",
+          }),
+        });
+        toast("Test page captured! Opening Jarvis Coach…");
+        if (res.capture?.id) state.companionLastId = Math.max(0, Number(res.capture.id) - 1);
+        if (state.data && res.capture) {
+          state.data.latest_companion = res.capture;
+          renderCompanionViewer(res.capture);
+        }
+        openCoach();
+      } catch (err) { toast(err.message); }
+    });
+
+    $("cp-advise-now-btn")?.addEventListener("click", async () => {
+      const btn = $("cp-advise-now-btn");
+      btn.disabled = true;
+      btn.textContent = "Analyzing…";
+      try {
+        const latest = await api("/api/companion-latest");
+        const cap = latest?.capture;
+        if (!cap?.id) {
+          toast("No captured Safari page yet");
+          return;
+        }
+        const adv = await api(`/api/companion/${cap.id}/advise`, {
+          method: "POST",
+          body: JSON.stringify({ date: state.date, save_to_chat: false }),
+        });
+        if (adv.capture) {
+          if (state.data) state.data.latest_companion = adv.capture;
+          renderCompanionViewer(adv.capture);
+        }
+        toast("Tailored advice generated ✓");
+      } catch (err) { toast(err.message); }
+      finally { btn.disabled = false; btn.textContent = "Advise on Latest"; }
     });
 
     // Schedule mode & nav
@@ -1955,6 +2326,53 @@
 
     // Task & Routine toggle / delete / edit / detail across Dashboard, Schedule & Plan
     document.addEventListener("click", async (e) => {
+      const wwCheck = e.target.closest("[data-ww-check]");
+      if (wwCheck) {
+        const sid = Number(wwCheck.dataset.wwCheck);
+        wwCheck.disabled = true;
+        wwCheck.textContent = "Checking…";
+        try {
+          const res = await api(`/api/watcher/${sid}/check?date=${encodeURIComponent(state.date)}`, { method: "POST" });
+          if (res.today) { state.data = res.today; renderAll(res.today); }
+          toast(res.result?.changed ? "Change detected & summarized ✓" : (res.result?.status || "Checked"));
+        } catch (err) { toast(err.message); }
+        finally { wwCheck.disabled = false; wwCheck.textContent = "Check Now"; }
+        return;
+      }
+      const wwDel = e.target.closest("[data-ww-del]");
+      if (wwDel) {
+        const sid = Number(wwDel.dataset.wwDel);
+        try {
+          const res = await api(`/api/watcher/${sid}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
+          if (res.today) { state.data = res.today; renderAll(res.today); }
+          toast("Watched URL removed");
+        } catch (err) { toast(err.message); }
+        return;
+      }
+      const alertReply = e.target.closest("[data-alert-reply]");
+      if (alertReply) {
+        const aid = Number(alertReply.dataset.alertReply);
+        const alertObj = (state.data?.email_alerts || []).find((a) => Number(a.id) === aid);
+        if (alertObj) {
+          const rawSender = alertObj.sender || "";
+          const emailMatch = rawSender.match(/<([^>]+)>/);
+          const toAddr = emailMatch ? emailMatch[1].trim() : (rawSender.includes("@") ? rawSender.trim() : "");
+          if ($("ep-to")) $("ep-to").value = toAddr;
+          const subj = alertObj.subject || "";
+          if ($("ep-subject")) $("ep-subject").value = /^re:/i.test(subj) ? subj : `Re: ${subj}`;
+          if ($("ep-context")) {
+            $("ep-context").value = `From: ${rawSender}\nSubject: ${subj}\nReceived: ${alertObj.received_at || ""}\nSummary: ${alertObj.summary || ""}`;
+          }
+          switchTab("assistant");
+          setAssistantSub("email");
+          setTimeout(() => {
+            $("email-polisher-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            $("ep-draft")?.focus();
+          }, 80);
+          toast("Composer pre-filled from email alert ✓");
+        }
+        return;
+      }
       const alertDismiss = e.target.closest("[data-alert-dismiss]");
       if (alertDismiss) {
         const aid = Number(alertDismiss.dataset.alertDismiss);
@@ -2598,10 +3016,97 @@
       pendingCreates.set(tempId, p);
     });
 
+    // Slide-Over Page-Companion 3s Poller & Banner
+    function renderCompanionBanner(cap) {
+      const banner = $("companion-live-banner");
+      if (!banner) return;
+      if (!cap || !cap.id) {
+        banner.style.display = "none";
+        banner.innerHTML = "";
+        return;
+      }
+      banner.style.display = "flex";
+      const safeTitle = esc(cap.title || "Shared Page");
+      const safeUrl = esc(cap.url || "");
+      banner.innerHTML = `
+        <div style="min-width:0;flex:1;">
+          <div style="font-weight:600;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">📄 ${safeTitle}</div>
+          ${safeUrl ? `<div style="font-size:0.7rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"><a href="${safeUrl}" target="_blank" rel="noopener">${safeUrl}</a></div>` : ""}
+        </div>
+        <span class="badge badge-accent" style="flex-shrink:0;">Synced</span>`;
+    }
+
+    async function pollCompanionOnce() {
+      const modalOpen = $("coach-modal")?.classList.contains("open");
+      if ((!modalOpen && !state.companionMode) || state.companionBusy) return;
+      try {
+        const res = await api("/api/companion-latest");
+        const cap = res?.capture;
+        if (!cap || !cap.id) return;
+        renderCompanionBanner(cap);
+        if (Number(cap.id) > Number(state.companionLastId || 0)) {
+          state.companionLastId = Number(cap.id);
+          if (state.data) state.data.latest_companion = cap;
+          if ((cap.ai_advice || "").trim()) {
+            appendMsg({ role: "assistant", content: `📄 **Companion Loaded:** ${cap.title}\n\n${cap.ai_advice}` });
+            return;
+          }
+          state.companionBusy = true;
+          const typingEl = document.createElement("div");
+          typingEl.className = "msg msg-assistant";
+          typingEl.innerHTML = `<div class="msg-bubble typing-bubble"><span></span><span></span><span></span></div>`;
+          $("coach-messages")?.appendChild(typingEl);
+          if ($("coach-messages")) $("coach-messages").scrollTop = $("coach-messages").scrollHeight;
+          try {
+            const adv = await api(`/api/companion/${cap.id}/advise`, {
+              method: "POST",
+              body: JSON.stringify({ date: state.date, save_to_chat: true }),
+            });
+            typingEl.remove();
+            if (adv.capture) renderCompanionBanner(adv.capture);
+            if (adv.assistant_message) {
+              appendMsg(adv.assistant_message);
+              if (adv.assistant_message.content) speak(adv.assistant_message.content);
+            } else if (adv.advice) {
+              appendMsg({ role: "assistant", content: adv.advice });
+              speak(adv.advice);
+            }
+            toast("New Safari page analyzed by Jarvis ✓");
+          } catch (err) {
+            typingEl.remove();
+            toast(`Companion advice error: ${err.message}`);
+          } finally {
+            state.companionBusy = false;
+          }
+        }
+      } catch (_) {}
+    }
+
+    function startCompanionPoll() {
+      if ($("companion-poll-badge")) $("companion-poll-badge").style.display = "inline-flex";
+      if (state.data?.latest_companion) renderCompanionBanner(state.data.latest_companion);
+      pollCompanionOnce();
+      if (!state.companionPollTimer) {
+        state.companionPollTimer = setInterval(pollCompanionOnce, 3000);
+      }
+    }
+
+    function stopCompanionPoll() {
+      if (state.companionMode) return;
+      if (state.companionPollTimer) {
+        clearInterval(state.companionPollTimer);
+        state.companionPollTimer = null;
+      }
+      if ($("companion-poll-badge")) $("companion-poll-badge").style.display = "none";
+    }
+
+    $("coach-close-btn")?.addEventListener("click", () => stopCompanionPoll());
+
     // Dashboard Coach Trigger + 3 Quick-Action Pills
     const openCoach = (prefill = "") => {
       $("coach-modal").classList.add("open");
       if (prefill) $("coach-input").value = prefill;
+      startCompanionPoll();
       setTimeout(() => $("coach-input").focus(), 100);
     };
     $("open-coach-btn").addEventListener("click", () => openCoach());
@@ -3273,6 +3778,45 @@
       }
     });
 
+    function handlePostAuthRoute() {
+      const cap = state.data?.latest_companion;
+      if (cap?.id && Number(cap.id) > Number(state.companionLastId || 0)) {
+        // Seed last seen id if it already has advice; if un-advised, let companion poller analyze it when opened
+        if ((cap.ai_advice || "").trim()) state.companionLastId = Number(cap.id);
+      }
+      const qp = new URLSearchParams(window.location.search);
+      if (qp.get("companion") === "1") {
+        state.companionMode = true;
+        document.body.classList.add("companion-mode");
+        if ($("companion-exit-btn")) $("companion-exit-btn").style.display = "inline-flex";
+        openCoach();
+        return;
+      }
+      const tab = qp.get("tab");
+      const sub = qp.get("sub");
+      if (tab === "assistant") {
+        switchTab("assistant");
+        if (sub) setAssistantSub(sub);
+      } else if (tab === "gym") {
+        switchTab("gym");
+        if (sub) setGymSub(sub);
+      } else if (tab === "more") {
+        switchTab("more");
+        if (sub) setMoreSub(sub);
+      } else if (tab) {
+        switchTab(tab);
+      }
+      const oauth = qp.get("oauth");
+      if (oauth === "success") {
+        const who = qp.get("who") || "";
+        toast(who ? `Microsoft connected: ${who} ✓` : "Microsoft OAuth2 connected ✓");
+        window.history.replaceState({}, "", "/");
+      } else if (oauth === "error") {
+        toast(`Microsoft OAuth failed: ${qp.get("msg") || "Unknown error"}`);
+        window.history.replaceState({}, "", "/");
+      }
+    }
+
     // Auth
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -3282,6 +3826,7 @@
         $("login-password").value = "";
         showGate(false);
         await Promise.all([loadHealth(), loadSnapshot(), loadChat()]);
+        handlePostAuthRoute();
       } catch (err) {
         $("login-error").textContent = err.message;
       }
@@ -3290,10 +3835,11 @@
       await api("/api/auth/logout", { method: "POST" }).catch(() => {});
       showGate(true);
     });
+    return handlePostAuthRoute;
   }
 
   async function boot() {
-    bindEvents();
+    const handlePostAuthRoute = bindEvents();
     ensureServiceWorker();
     await loadHealth();
     try {
@@ -3301,6 +3847,7 @@
       if (me.authenticated) {
         showGate(false);
         await Promise.all([loadSnapshot(), loadChat()]);
+        handlePostAuthRoute();
       } else {
         showGate(true);
       }
