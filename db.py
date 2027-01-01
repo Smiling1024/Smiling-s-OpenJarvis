@@ -3710,22 +3710,38 @@ def delete_webauthn_credential(conn: sqlite3.Connection, cred_row_id: int) -> No
 
 # ---- Cross-Device Real-Time Sync & Clean-Slate Wipe ----
 
+_SYNC_VER_LOCK = threading.Lock()
+_LAST_SYNC_MS = 0
+
+
 def get_sync_version(conn: Any) -> str:
+    global _LAST_SYNC_MS
     row = conn.execute("SELECT value FROM settings WHERE key = 'sync_version'").fetchone()
     if row and row["value"]:
-        return str(row["value"])
+        val = str(row["value"])
+        if val.isdigit():
+            with _SYNC_VER_LOCK:
+                _LAST_SYNC_MS = max(_LAST_SYNC_MS, int(val))
+        return val
     ver = str(int(time.time() * 1000))
     conn.execute(
         "INSERT INTO settings (key, value) VALUES ('sync_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (ver,),
     )
+    with _SYNC_VER_LOCK:
+        _LAST_SYNC_MS = max(_LAST_SYNC_MS, int(ver))
     return ver
 
 
 def bump_sync_version(conn: Any) -> str:
-    row = conn.execute("SELECT value FROM settings WHERE key = 'sync_version'").fetchone()
-    prev = int(row["value"]) if (row and str(row["value"]).isdigit()) else 0
-    ver = str(max(int(time.time() * 1000), prev + 1))
+    global _LAST_SYNC_MS
+    with _SYNC_VER_LOCK:
+        if _LAST_SYNC_MS == 0:
+            row = conn.execute("SELECT value FROM settings WHERE key = 'sync_version'").fetchone()
+            if row and str(row["value"]).isdigit():
+                _LAST_SYNC_MS = int(row["value"])
+        _LAST_SYNC_MS = max(int(time.time() * 1000), _LAST_SYNC_MS + 1)
+        ver = str(_LAST_SYNC_MS)
     conn.execute(
         "INSERT INTO settings (key, value) VALUES ('sync_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         (ver,),

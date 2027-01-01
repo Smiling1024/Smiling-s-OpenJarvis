@@ -16,7 +16,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -257,6 +257,7 @@ async def auth_gate(request: Request, call_next):
         and not path.startswith("/api/auth/")
         and request.method in ("POST", "PUT", "PATCH", "DELETE")
         and response.status_code < 400
+        and "x-sync-version" not in response.headers
     ):
         try:
             with get_conn() as conn:
@@ -965,10 +966,19 @@ async def analyze_page(payload: AnalyzePageRequest) -> dict[str, Any]:
 
 
 @app.delete("/api/reading-notes/{note_id}")
-def delete_reading_note(note_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_reading_note(
+    note_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM reading_notes WHERE id = ?", (note_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": note_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -998,7 +1008,7 @@ def progress_view(
 
 
 @app.patch("/api/goals")
-def update_goals_settings(payload: GoalsSettingsUpdate) -> dict[str, Any]:
+def update_goals_settings(payload: GoalsSettingsUpdate, response: Response) -> dict[str, Any]:
     updates = payload.model_dump(exclude_none=True)
     if not updates:
         raise HTTPException(status_code=400, detail="No goal fields provided")
@@ -1008,13 +1018,15 @@ def update_goals_settings(payload: GoalsSettingsUpdate) -> dict[str, Any]:
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (k, str(int(v))),
             )
-    return {"ok": True, "updated": updates}
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    return {"ok": True, "updated": updates, "version": ver}
 
 
 # ---- Tasks & Reordering ----
 
 @app.post("/api/tasks")
-def create_task(payload: TaskCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_task(payload: TaskCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     dl = validate_date(payload.deadline_date) if payload.deadline_date.strip() else ""
     prog = 100 if payload.progress_pct >= 100 else payload.progress_pct
@@ -1029,17 +1041,21 @@ def create_task(payload: TaskCreate, lite: bool = Query(default=False)) -> dict[
             (ds, payload.title.strip(), payload.scheduled_time.strip(), payload.duration_min, payload.category, payload.importance, dl, prog, max_order + 1, done),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id}
+        return {"ok": True, "id": new_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/tasks/reorder")
-def reorder_tasks(payload: TaskReorder) -> dict[str, Any]:
+def reorder_tasks(payload: TaskReorder, response: Response) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         for idx, tid in enumerate(payload.task_ids, start=1):
             conn.execute("UPDATE tasks SET sort_order = ? WHERE id = ? AND date = ?", (idx, int(tid), ds))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     return get_today_snapshot(ds)
 
 
@@ -1047,6 +1063,7 @@ def reorder_tasks(payload: TaskReorder) -> dict[str, Any]:
 def update_task(
     task_id: int,
     payload: TaskUpdate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -1091,15 +1108,18 @@ def update_task(
         if fields:
             values.append(task_id)
             conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": task_id}
+        return {"ok": True, "id": task_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/tasks/{task_id}")
 def delete_task(
     task_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -1108,9 +1128,11 @@ def delete_task(
         if row is None:
             raise HTTPException(status_code=404, detail="Task not found")
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": task_id}
+        return {"ok": True, "id": task_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -1132,18 +1154,30 @@ def _normalize_recurrence(value: str | None) -> str:
 
 
 @app.put("/api/settings/low-energy")
-def update_low_energy(payload: LowEnergyUpdate) -> dict[str, Any]:
+def update_low_energy(
+    payload: LowEnergyUpdate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO settings (key, value) VALUES ('low_energy_mode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             ("1" if payload.enabled else "0",),
         )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "enabled": payload.enabled, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.put("/api/settings/rest-mode")
-def update_rest_mode(payload: RestModeUpdate) -> dict[str, Any]:
+def update_rest_mode(
+    payload: RestModeUpdate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         if payload.active:
@@ -1171,12 +1205,17 @@ def update_rest_mode(payload: RestModeUpdate) -> dict[str, Any]:
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (k, v),
             )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "active": payload.active, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/habits")
 def create_habit(
     payload: HabitCreate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -1208,8 +1247,10 @@ def create_habit(
             ),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id, "log_category": log_cat}
+        return {"ok": True, "id": new_id, "log_category": log_cat, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -1217,6 +1258,7 @@ def create_habit(
 def update_habit(
     habit_id: int,
     payload: HabitUpdate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -1253,13 +1295,15 @@ def update_habit(
             """,
             (title, target_label, routine_period, recurrence, scheduled_time, bare_minimum, tier_num, tiers_json, log_cat, habit_id),
         )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": habit_id}
+        return {"ok": True, "id": habit_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/habits/routine-complete")
-def complete_routine(payload: RoutineComplete) -> dict[str, Any]:
+def complete_routine(payload: RoutineComplete, response: Response) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
@@ -1279,11 +1323,13 @@ def complete_routine(payload: RoutineComplete) -> dict[str, Any]:
                 )
             else:
                 conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (hr["id"], ds))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     return get_today_snapshot(ds)
 
 
 @app.post("/api/habits/{habit_id}/toggle")
-def toggle_habit(habit_id: int, payload: HabitToggle, lite: bool = Query(default=False)) -> dict[str, Any]:
+def toggle_habit(habit_id: int, payload: HabitToggle, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         exists = conn.execute(
@@ -1309,6 +1355,8 @@ def toggle_habit(habit_id: int, payload: HabitToggle, lite: bool = Query(default
             )
         else:
             conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (habit_id, ds))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     toggled = {
         "id": habit_id,
         "title": exists["title"],
@@ -1316,7 +1364,7 @@ def toggle_habit(habit_id: int, payload: HabitToggle, lite: bool = Query(default
         "log_category": (exists["log_category"] or "none").lower(),
     }
     if lite:
-        return {"ok": True, "toggled_habit": toggled}
+        return {"ok": True, "toggled_habit": toggled, "version": ver}
     snap = get_today_snapshot(ds)
     snap["toggled_habit"] = toggled
     return snap
@@ -1325,14 +1373,17 @@ def toggle_habit(habit_id: int, payload: HabitToggle, lite: bool = Query(default
 @app.delete("/api/habits/{habit_id}")
 def delete_habit(
     habit_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM habits WHERE id = ?", (habit_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": habit_id}
+        return {"ok": True, "id": habit_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -1451,10 +1502,19 @@ async def create_lesson(payload: LapseLessonCreate) -> dict[str, Any]:
 
 
 @app.delete("/api/lessons/{lesson_id}")
-def delete_lesson(lesson_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_lesson(
+    lesson_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM lapse_lessons WHERE id = ?", (lesson_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": lesson_id, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
@@ -1518,7 +1578,9 @@ def finance_get(
 @app.post("/api/finance/categories")
 def finance_create_category(
     payload: FinanceCategoryCreate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     color = payload.color.strip()
@@ -1530,24 +1592,38 @@ def finance_create_category(
             (payload.name.strip(), payload.kind, color),
         )
         row = dict(conn.execute("SELECT * FROM finance_categories WHERE id = ?", (cur.lastrowid,)).fetchone())
-        fin = get_finance_snapshot(conn, ds)
+        ver = bump_sync_version(conn)
+        fin = None if lite else get_finance_snapshot(conn, ds)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "category": row, "version": ver}
     return {"ok": True, "category": row, "finance": fin, "today": get_today_snapshot(ds)}
 
 
 @app.delete("/api/finance/categories/{cat_id}")
 def finance_delete_category(
     cat_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM finance_categories WHERE id = ?", (cat_id,))
-        fin = get_finance_snapshot(conn, ds)
+        ver = bump_sync_version(conn)
+        fin = None if lite else get_finance_snapshot(conn, ds)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": cat_id, "version": ver}
     return {"ok": True, "finance": fin, "today": get_today_snapshot(ds)}
 
 
 @app.post("/api/finance/transactions")
-def finance_create_tx(payload: FinanceTxCreate) -> dict[str, Any]:
+def finance_create_tx(
+    payload: FinanceTxCreate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         cid, cname, ccolor = _resolve_fin_cat(conn, payload.tx_type, payload.category_id)
@@ -1559,7 +1635,11 @@ def finance_create_tx(payload: FinanceTxCreate) -> dict[str, Any]:
             (ds, payload.tx_type, cid, cname, ccolor, round(float(payload.amount), 2), payload.note.strip()),
         )
         tx = dict(conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (cur.lastrowid,)).fetchone())
-        fin = get_finance_snapshot(conn, ds)
+        ver = bump_sync_version(conn)
+        fin = None if lite else get_finance_snapshot(conn, ds)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "transaction": tx, "version": ver}
     return {"ok": True, "transaction": tx, "finance": fin, "today": get_today_snapshot(ds)}
 
 
@@ -1567,7 +1647,9 @@ def finance_create_tx(payload: FinanceTxCreate) -> dict[str, Any]:
 def finance_update_tx(
     tx_id: int,
     payload: FinanceTxUpdate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     snap_ds = validate_date(date_param)
     with get_conn() as conn:
@@ -1592,19 +1674,29 @@ def finance_update_tx(
             (tx_date, tx_type, cid, cname, ccolor, amount, note, tx_id),
         )
         tx = dict(conn.execute("SELECT * FROM finance_transactions WHERE id = ?", (tx_id,)).fetchone())
-        fin = get_finance_snapshot(conn, snap_ds)
+        ver = bump_sync_version(conn)
+        fin = None if lite else get_finance_snapshot(conn, snap_ds)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "transaction": tx, "version": ver}
     return {"ok": True, "transaction": tx, "finance": fin, "today": get_today_snapshot(snap_ds)}
 
 
 @app.delete("/api/finance/transactions/{tx_id}")
 def finance_delete_tx(
     tx_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM finance_transactions WHERE id = ?", (tx_id,))
-        fin = get_finance_snapshot(conn, ds)
+        ver = bump_sync_version(conn)
+        fin = None if lite else get_finance_snapshot(conn, ds)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": tx_id, "version": ver}
     return {"ok": True, "finance": fin, "today": get_today_snapshot(ds)}
 
 
@@ -1762,7 +1854,11 @@ def sentinel_status() -> dict[str, Any]:
 
 
 @app.put("/api/sentinel/config")
-def sentinel_save_config(payload: SentinelConfigUpdate) -> dict[str, Any]:
+def sentinel_save_config(
+    payload: SentinelConfigUpdate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         conn.execute(
@@ -1794,11 +1890,19 @@ def sentinel_save_config(payload: SentinelConfigUpdate) -> dict[str, Any]:
                     "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (secret_key, val.strip()),
                 )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
 @app.put("/api/assistant/style")
-def assistant_save_style(payload: AssistantStyleUpdate) -> dict[str, Any]:
+def assistant_save_style(
+    payload: AssistantStyleUpdate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         for k, v in (
@@ -1809,6 +1913,10 @@ def assistant_save_style(payload: AssistantStyleUpdate) -> dict[str, Any]:
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (k, v),
             )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
@@ -2027,10 +2135,19 @@ async def api_watcher_check_all(date_param: str | None = Query(default=None, ali
 
 
 @app.delete("/api/watcher/{site_id}")
-def api_watcher_delete(site_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def api_watcher_delete(
+    site_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM watched_sites WHERE id = ?", (site_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": site_id, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
@@ -2071,15 +2188,29 @@ def sentinel_test_push() -> dict[str, Any]:
 
 
 @app.post("/api/sentinel/alerts/{alert_id}/dismiss")
-def sentinel_dismiss_alert(alert_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def sentinel_dismiss_alert(
+    alert_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("UPDATE email_alerts SET dismissed = 1 WHERE id = ?", (alert_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": alert_id, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
 @app.post("/api/sentinel/alerts/{alert_id}/add-to-plan")
-def sentinel_add_alert_to_plan(alert_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def sentinel_add_alert_to_plan(
+    alert_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM email_alerts WHERE id = ?", (alert_id,)).fetchone()
@@ -2089,14 +2220,19 @@ def sentinel_add_alert_to_plan(alert_id: int, date_param: str | None = Query(def
         task_date = row["action_date"] if (row["action_date"] and DATE_RE.match(row["action_date"])) else ds
         task_time = row["action_time"] or "09:00"
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (task_date,)).fetchone()[0]
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO tasks (date, title, scheduled_time, duration_min, category, sort_order, importance, deadline_date, progress_pct)
             VALUES (?, ?, ?, 45, 'focus', ?, 8, ?, 0)
             """,
             (task_date, task_title, task_time, int(max_order) + 1, task_date),
         )
+        new_tid = int(cur.lastrowid) if cur.lastrowid else 0
         conn.execute("UPDATE email_alerts SET added_to_plan = 1 WHERE id = ?", (alert_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "task_id": new_tid, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds)}
 
 
@@ -2113,8 +2249,13 @@ def workout_progression(exercise: str | None = Query(default=None)) -> dict[str,
 
 
 @app.put("/api/body-weight")
-def upsert_body_weight(payload: BodyWeightUpdate) -> dict[str, Any]:
+def upsert_body_weight(
+    payload: BodyWeightUpdate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
+    wt = round(payload.weight_kg, 1)
     with get_conn() as conn:
         conn.execute(
             """
@@ -2122,12 +2263,17 @@ def upsert_body_weight(payload: BodyWeightUpdate) -> dict[str, Any]:
             VALUES (?, ?, datetime('now'))
             ON CONFLICT(date) DO UPDATE SET weight_kg = excluded.weight_kg, updated_at = datetime('now')
             """,
-            (ds, round(payload.weight_kg, 1)),
+            (ds, wt),
         )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "weight_kg": wt, "date": ds, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_exercise_progression()}
 
+
 @app.post("/api/workouts")
-def create_workout(payload: WorkoutCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_workout(payload: WorkoutCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         cur = conn.execute(
@@ -2135,13 +2281,21 @@ def create_workout(payload: WorkoutCreate, lite: bool = Query(default=False)) ->
             (ds, payload.exercise.strip(), payload.sets, payload.reps, round(payload.weight_kg, 1), payload.notes.strip()),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id}
+        return {"ok": True, "id": new_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.put("/api/workouts/templates/{template_id}")
-def update_workout_template(template_id: int, payload: TemplateUpdate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def update_workout_template(
+    template_id: int,
+    payload: TemplateUpdate,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         row = conn.execute("SELECT name FROM workout_templates WHERE id = ?", (template_id,)).fetchone()
@@ -2162,15 +2316,24 @@ def update_workout_template(template_id: int, payload: TemplateUpdate, date_para
             "UPDATE workout_templates SET name = ?, exercises_json = ? WHERE id = ?",
             (new_name, json.dumps(exercises_data, ensure_ascii=False), template_id),
         )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": template_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/workouts/bulk")
-def create_workouts_bulk(payload: BulkWorkoutCreate) -> dict[str, Any]:
+def create_workouts_bulk(
+    payload: BulkWorkoutCreate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
+    ids: list[int] = []
     with get_conn() as conn:
         for ex in payload.exercises:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     ds,
@@ -2181,12 +2344,23 @@ def create_workouts_bulk(payload: BulkWorkoutCreate) -> dict[str, Any]:
                     (ex.notes.strip() or payload.split_name.strip())[:160],
                 ),
             )
+            ids.append(int(cur.lastrowid) if cur.lastrowid else 0)
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "ids": ids, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/workouts/templates/{template_id}/apply")
-def apply_workout_template(template_id: int, payload: TemplateApply) -> dict[str, Any]:
+def apply_workout_template(
+    template_id: int,
+    payload: TemplateApply,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(payload.date)
+    ids: list[int] = []
     with get_conn() as conn:
         row = conn.execute(
             "SELECT name, exercises_json FROM workout_templates WHERE id = ?", (template_id,)
@@ -2207,7 +2381,7 @@ def apply_workout_template(template_id: int, payload: TemplateApply) -> dict[str
         else:
             exercises = json.loads(row["exercises_json"] or "[]")
         for ex in exercises:
-            conn.execute(
+            cur = conn.execute(
                 "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     ds,
@@ -2218,6 +2392,11 @@ def apply_workout_template(template_id: int, payload: TemplateApply) -> dict[str
                     str(ex.get("notes") or row["name"])[:160],
                 ),
             )
+            ids.append(int(cur.lastrowid) if cur.lastrowid else 0)
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "ids": ids, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -2234,6 +2413,7 @@ async def workout_ai_progression(date_param: str | None = Query(default=None, al
 @app.delete("/api/workouts/{workout_id}")
 def delete_workout(
     workout_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -2242,16 +2422,18 @@ def delete_workout(
         if row is None:
             raise HTTPException(status_code=404, detail="Workout not found")
         conn.execute("DELETE FROM workouts WHERE id = ?", (workout_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": workout_id}
+        return {"ok": True, "id": workout_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 # ---- Nutrition & Water ----
 
 @app.post("/api/nutrition")
-def create_nutrition(payload: NutritionCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_nutrition(payload: NutritionCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         cur = conn.execute(
@@ -2267,14 +2449,17 @@ def create_nutrition(payload: NutritionCreate, lite: bool = Query(default=False)
             ),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id}
+        return {"ok": True, "id": new_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/nutrition/{log_id}")
 def delete_nutrition(
     log_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -2283,38 +2468,51 @@ def delete_nutrition(
         if row is None:
             raise HTTPException(status_code=404, detail="Nutrition log not found")
         conn.execute("DELETE FROM nutrition_logs WHERE id = ?", (log_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": log_id}
+        return {"ok": True, "id": log_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/water")
-def create_water(payload: WaterCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_water(payload: WaterCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         cur = conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (ds, payload.amount_ml))
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id}
+        return {"ok": True, "id": new_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/water/{log_id}")
-def delete_water(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_water(
+    log_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date FROM water_logs WHERE id = ?", (log_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Water log not found")
         conn.execute("DELETE FROM water_logs WHERE id = ?", (log_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": log_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 # ---- Study Sessions & Selectable Practice Progression ----
 
 @app.post("/api/study")
-def create_study_log(payload: StudyCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_study_log(payload: StudyCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         cur = conn.execute(
@@ -2322,14 +2520,17 @@ def create_study_log(payload: StudyCreate, lite: bool = Query(default=False)) ->
             (ds, payload.subject.strip(), payload.duration_min, payload.focus_rating, payload.notes.strip()),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id}
+        return {"ok": True, "id": new_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/study/{study_id}")
 def delete_study_log(
     study_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -2338,9 +2539,11 @@ def delete_study_log(
         if row is None:
             raise HTTPException(status_code=404, detail="Study log not found")
         conn.execute("DELETE FROM study_logs WHERE id = ?", (study_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": study_id}
+        return {"ok": True, "id": study_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -2350,7 +2553,12 @@ def practice_progression(skill: str | None = Query(default=None)) -> dict[str, A
 
 
 @app.post("/api/practice/skills")
-def create_practice_skill(payload: PracticeSkillCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def create_practice_skill(
+    payload: PracticeSkillCreate,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     name = payload.name.strip()
     unit = payload.metric_unit.strip() or "score"
@@ -2363,11 +2571,17 @@ def create_practice_skill(payload: PracticeSkillCreate, date_param: str | None =
             """,
             (name, unit, payload.target_label.strip()),
         )
+        row = conn.execute("SELECT id, name, metric_unit, target_label FROM practice_skills WHERE name = ?", (name,)).fetchone()
+        skill_obj = dict(row) if row else {"id": 0, "name": name, "metric_unit": unit, "target_label": payload.target_label.strip()}
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "skill": skill_obj, "id": skill_obj["id"], "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(name)}
 
 
 @app.post("/api/practice/logs")
-def create_practice_log(payload: PracticeLogCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def create_practice_log(payload: PracticeLogCreate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     sname = payload.skill_name.strip()
     unit = payload.metric_unit.strip() or "score"
@@ -2393,14 +2607,17 @@ def create_practice_log(payload: PracticeLogCreate, lite: bool = Query(default=F
             (skill_id, canonical, ds, payload.duration_min, round(float(payload.metric_value), 2), unit, payload.notes.strip()),
         )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id, "skill_name": canonical, "metric_unit": unit}
+        return {"ok": True, "id": new_id, "skill_name": canonical, "metric_unit": unit, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(canonical)}
 
 
 @app.delete("/api/practice/logs/{log_id}")
 def delete_practice_log(
     log_id: int,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -2409,17 +2626,19 @@ def delete_practice_log(
         if row is None:
             raise HTTPException(status_code=404, detail="Practice log not found")
         conn.execute("DELETE FROM practice_logs WHERE id = ?", (log_id,))
+        ver = bump_sync_version(conn)
         ds = validate_date(date_param) if date_param else row["date"]
         sname = row["skill_name"]
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": log_id}
+        return {"ok": True, "id": log_id, "version": ver}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(sname)}
 
 
 # ---- Mood, Sleep & Energy Check-ins ----
 
 @app.put("/api/checkin")
-def upsert_checkin(payload: CheckinUpdate, lite: bool = Query(default=False)) -> dict[str, Any]:
+def upsert_checkin(payload: CheckinUpdate, response: Response, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         conn.execute(
@@ -2436,16 +2655,24 @@ def upsert_checkin(payload: CheckinUpdate, lite: bool = Query(default=False)) ->
             """,
             (ds, payload.mood, payload.energy, round(payload.sleep_hours, 1), payload.sleep_quality, payload.journal.strip()),
         )
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "date": ds}
+        return {"ok": True, "date": ds, "version": ver}
     return get_today_snapshot(ds)
 
 
 # ---- Long-Term Plans & Goals ----
 
 @app.post("/api/goals-plan")
-def create_goal(payload: GoalCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def create_goal(
+    payload: GoalCreate,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
+    step_ids: list[int] = []
     with get_conn() as conn:
         cur = conn.execute(
             "INSERT INTO goals (title, category, timeframe, due_date, notes) VALUES (?, ?, ?, ?, ?)",
@@ -2455,18 +2682,32 @@ def create_goal(payload: GoalCreate, date_param: str | None = Query(default=None
         for i, st in enumerate(payload.steps, start=1):
             st_clean = st.strip()[:140]
             if st_clean:
-                conn.execute(
+                scur = conn.execute(
                     "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
                     (gid, st_clean, i),
                 )
+                step_ids.append(int(scur.lastrowid) if scur.lastrowid else 0)
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": gid, "step_ids": step_ids, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/goals-plan/{goal_id}")
-def delete_goal(goal_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_goal(
+    goal_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("UPDATE goals SET archived = 1 WHERE id = ?", (goal_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": goal_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -2474,17 +2715,24 @@ def delete_goal(goal_id: int, date_param: str | None = Query(default=None, alias
 def add_goal_step(
     goal_id: int,
     payload: GoalStepCreate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         if not conn.execute("SELECT id FROM goals WHERE id = ? AND archived = 0", (goal_id,)).fetchone():
             raise HTTPException(status_code=404, detail="Goal not found")
         max_o = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM goal_steps WHERE goal_id = ?", (goal_id,)).fetchone()[0]
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO goal_steps (goal_id, title, completed, sort_order) VALUES (?, ?, 0, ?)",
             (goal_id, payload.title.strip(), max_o + 1),
         )
+        sid = int(cur.lastrowid) if cur.lastrowid else 0
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": sid, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -2492,6 +2740,7 @@ def add_goal_step(
 def update_goal_step(
     step_id: int,
     payload: GoalStepUpdate,
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     lite: bool = Query(default=False),
 ) -> dict[str, Any]:
@@ -2504,16 +2753,27 @@ def update_goal_step(
             conn.execute("UPDATE goal_steps SET completed = ? WHERE id = ?", (1 if payload.completed else 0, step_id))
         if payload.title is not None:
             conn.execute("UPDATE goal_steps SET title = ? WHERE id = ?", (payload.title.strip(), step_id))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": step_id}
+        return {"ok": True, "id": step_id, "version": ver}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/goal-steps/{step_id}")
-def delete_goal_step(step_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_goal_step(
+    step_id: int,
+    response: Response,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM goal_steps WHERE id = ?", (step_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": step_id, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -2565,13 +2825,16 @@ async def send_chat(payload: ChatRequest) -> dict[str, Any]:
 
 @app.delete("/api/chat")
 def clear_chat(
+    response: Response,
     date_param: str | None = Query(default=None, alias="date"),
     room: Literal["coach", "reader", "planner"] = Query(default="coach"),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM chat_messages WHERE date = ? AND room = ?", (ds, room))
-    return {"ok": True, "date": ds, "room": room}
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    return {"ok": True, "date": ds, "room": room, "version": ver}
 
 
 @app.get("/api/widget-summary")
