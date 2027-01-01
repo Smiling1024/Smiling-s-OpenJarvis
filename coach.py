@@ -19,9 +19,25 @@ JARVIS_BIN = shutil.which("jarvis") or str(Path.home() / ".local" / "bin" / "jar
 OPENJARVIS_CONFIG = Path.home() / ".openjarvis" / "config.toml"
 
 
+def _get_openrouter_api_key() -> str:
+    key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    if key:
+        return key
+    env_file = Path.home() / ".openjarvis" / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if line.startswith("OPENROUTER_API_KEY="):
+                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val
+    return ""
+
+
 def get_openjarvis_status() -> dict[str, Any]:
-    """Inspect whether `jarvis` is available and read active engine/model."""
+    """Inspect whether `jarvis` CLI or `OPENROUTER_API_KEY` is available and read active engine/model."""
     installed = Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None
+    api_key = _get_openrouter_api_key()
     engine = "unknown"
     model = "unknown"
     if OPENJARVIS_CONFIG.exists():
@@ -32,8 +48,13 @@ def get_openjarvis_status() -> dict[str, Any]:
             engine = m_eng.group(1)
         if m_mod:
             model = m_mod.group(1)
+    elif api_key:
+        engine = "openrouter"
+        model = (os.environ.get("OPENROUTER_MODEL") or "openrouter/free").strip() or "openrouter/free"
     return {
-        "installed": installed,
+        "installed": installed or bool(api_key),
+        "cli_installed": installed,
+        "openrouter_configured": bool(api_key),
         "binary": JARVIS_BIN,
         "engine": engine,
         "model": model,
@@ -517,38 +538,84 @@ def apply_actions(date_str: str, actions: list[dict[str, Any]]) -> list[dict[str
     return applied
 
 
-def _run_openrouter_http(prompt: str, timeout: int = 25) -> str:
-    api_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
+    api_key = _get_openrouter_api_key()
     if not api_key:
         raise RuntimeError("Neither `jarvis` CLI nor `OPENROUTER_API_KEY` environment variable is configured")
-    import httpx
 
-    pref = (os.environ.get("OPENROUTER_MODEL") or "google/gemma-4-26b-a4b-it:free").strip()
-    models = [pref, "openrouter/free", "z-ai/glm-5.3:free"]
+    pref = (os.environ.get("OPENROUTER_MODEL") or "openrouter/free").strip() or "openrouter/free"
+    if pref.startswith("openrouter/") and pref != "openrouter/free" and pref.count("/") >= 2:
+        pref = pref[len("openrouter/") :]
+    models = list(
+        dict.fromkeys(
+            [
+                pref,
+                "openrouter/free",
+                "nvidia/nemotron-3.5-lightning:free",
+                "google/gemma-4-26b-a4b-it:free",
+                "z-ai/glm-5.3:free",
+            ]
+        )
+    )
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://liferebuild-jarvis.onrender.com"),
+        "X-Title": "Jarvis Life OS",
+    }
+    per_model_timeout = min(max(8, int(timeout)), 18)
     last_err = ""
-    for model in dict.fromkeys(models):
+    try:
+        import httpx  # type: ignore
+    except ImportError:
+        httpx = None  # type: ignore
+
+    for model in models:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        }
         try:
-            resp = httpx.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                },
-                timeout=timeout,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                text = (data.get("choices") or [{}])[0].get("message", {}).get("content", "").strip()
+            if httpx is not None:
+                resp = httpx.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=per_model_timeout,
+                )
+                status = resp.status_code
+                raw_text = resp.text
+                data = resp.json() if status == 200 else {}
+            else:
+                import urllib.error
+                import urllib.request
+
+                req = urllib.request.Request(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=per_model_timeout) as r:
+                        status = r.status
+                        raw_text = r.read().decode("utf-8", errors="replace")
+                        data = json.loads(raw_text) if status == 200 else {}
+                except urllib.error.HTTPError as he:
+                    status = he.code
+                    raw_text = he.read().decode("utf-8", errors="replace")
+                    data = {}
+
+            if status == 200:
+                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
                 if text:
                     return text
-            last_err = f"OpenRouter HTTP {resp.status_code}: {resp.text[:160]}"
+            last_err = f"OpenRouter HTTP {status} ({model}): {raw_text[:160]}"
+            logger.warning("%s", last_err)
         except Exception as exc:
-            last_err = str(exc)
+            last_err = f"{model}: {exc}"
+            logger.warning("OpenRouter request failed (%s): %s", model, exc)
     raise RuntimeError(last_err or "OpenRouter request failed")
 
 
@@ -557,7 +624,8 @@ def _run_jarvis(prompt: str, timeout: int = 25) -> str:
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
     env["NO_COLOR"] = "1"
 
-    if not Path(JARVIS_BIN).exists() and shutil.which("jarvis") is None:
+    has_cli = (Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None) and OPENJARVIS_CONFIG.exists()
+    if not has_cli:
         return _run_openrouter_http(prompt, timeout=timeout)
 
     attempts = [None, "openrouter/openrouter/free", "openrouter/z-ai/glm-5.3:free"]
@@ -593,7 +661,7 @@ def _run_jarvis(prompt: str, timeout: int = 25) -> str:
         last_err = stderr or stdout or f"jarvis ask exited with code {proc.returncode}"
         logger.warning("jarvis ask failed rc=%s model=%s err=%s", proc.returncode, fallback_model or "default", last_err[:200])
 
-    if (os.environ.get("OPENROUTER_API_KEY") or "").strip():
+    if _get_openrouter_api_key():
         return _run_openrouter_http(prompt, timeout=timeout)
     raise RuntimeError(last_err or "OpenJarvis did not respond in time")
 

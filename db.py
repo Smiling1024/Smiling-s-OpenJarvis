@@ -56,7 +56,7 @@ class _HybridRow(dict):
         return super().__getitem__(key)
 
 
-def _qmark_to_pct(sql: str) -> str:
+def _qmark_to_pct(sql: str, escape_pct: bool = True) -> str:
     out: list[str] = []
     in_sq = False
     i = 0
@@ -70,6 +70,8 @@ def _qmark_to_pct(sql: str) -> str:
                 i += 2
                 continue
             in_sq = not in_sq
+        elif ch == "%" and escape_pct:
+            out.append("%%")
         elif ch == "?" and not in_sq:
             out.append("%s")
         else:
@@ -78,7 +80,7 @@ def _qmark_to_pct(sql: str) -> str:
     return "".join(out)
 
 
-def _translate_pg_sql(sql: str, for_executemany: bool = False) -> tuple[str, bool]:
+def _translate_pg_sql(sql: str, for_executemany: bool = False, escape_pct: bool = True) -> tuple[str, bool]:
     s = sql.strip()
     has_semi = s.endswith(";")
     if has_semi:
@@ -91,7 +93,7 @@ def _translate_pg_sql(sql: str, for_executemany: bool = False) -> tuple[str, boo
         if not re.search(r"\bON\s+CONFLICT\b", s, flags=re.IGNORECASE):
             s = f"{s} ON CONFLICT DO NOTHING"
 
-    s = _qmark_to_pct(s)
+    s = _qmark_to_pct(s, escape_pct=escape_pct)
 
     want_returning = False
     if not for_executemany:
@@ -133,7 +135,7 @@ class _PgConnWrapper:
     def execute(self, sql: str, params: Iterable[Any] = ()) -> _PgCursorWrapper:
         from psycopg2.extras import RealDictCursor
 
-        pg_sql, want_ret = _translate_pg_sql(sql, for_executemany=False)
+        pg_sql, want_ret = _translate_pg_sql(sql, for_executemany=False, escape_pct=True)
         cur = self._conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(pg_sql, tuple(params) if params is not None else ())
         last_id: int | None = None
@@ -146,7 +148,7 @@ class _PgConnWrapper:
     def executemany(self, sql: str, seq_of_params: Iterable[Iterable[Any]]) -> _PgCursorWrapper:
         from psycopg2.extras import RealDictCursor
 
-        pg_sql, _ = _translate_pg_sql(sql, for_executemany=True)
+        pg_sql, _ = _translate_pg_sql(sql, for_executemany=True, escape_pct=True)
         cur = self._conn.cursor(cursor_factory=RealDictCursor)
         cur.executemany(pg_sql, [tuple(p) for p in seq_of_params])
         return _PgCursorWrapper(cur)
@@ -156,7 +158,7 @@ class _PgConnWrapper:
         for stmt in script.split(";"):
             cleaned = stmt.strip()
             if cleaned:
-                pg_stmt, _ = _translate_pg_sql(cleaned, for_executemany=True)
+                pg_stmt, _ = _translate_pg_sql(cleaned, for_executemany=True, escape_pct=False)
                 cur.execute(pg_stmt)
 
     def commit(self) -> None:
@@ -804,7 +806,7 @@ def detect_lapsed_items(conn: sqlite3.Connection, date_str: str, rest_mode: dict
         hid = int(h["id"])
         # Skip if user already logged a lapse reflection for this habit in past 14 days
         recent_lesson = conn.execute(
-            "SELECT id FROM lapse_lessons WHERE habit_id = ? AND date(created_at) >= ? LIMIT 1",
+            "SELECT id FROM lapse_lessons WHERE habit_id = ? AND substr(created_at, 1, 10) >= ? LIMIT 1",
             (hid, recent_cut),
         ).fetchone()
         if recent_lesson:
@@ -829,7 +831,7 @@ def detect_lapsed_items(conn: sqlite3.Connection, date_str: str, rest_mode: dict
 
     # Gym routine overall
     recent_gym_lesson = conn.execute(
-        "SELECT id FROM lapse_lessons WHERE target_type = 'gym' AND date(created_at) >= ? LIMIT 1",
+        "SELECT id FROM lapse_lessons WHERE target_type = 'gym' AND substr(created_at, 1, 10) >= ? LIMIT 1",
         (recent_cut,),
     ).fetchone()
     if not recent_gym_lesson:

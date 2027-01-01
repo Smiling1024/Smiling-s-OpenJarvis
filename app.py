@@ -1628,6 +1628,19 @@ def download_zip() -> FileResponse:
     )
 
 
+@app.get("/download/jarvis-fixed.zip")
+def download_fixed_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-fixed.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-fixed.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/")
 def serve_index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
