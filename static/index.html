@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20270101_v6">
+  <link rel="stylesheet" href="/static/styles.css?v=20270101_v7">
 </head>
 <body>
   <!-- Password Login Gate -->
@@ -918,32 +918,35 @@
     </button>
   </nav>
 
-  <!-- Centered Coach Sheet Modal -->
+  <!-- Centered Coach Sheet Modal (3 Independent AI Rooms: Coach, Reader, Planner) -->
   <div id="coach-modal" class="modal-backdrop" role="dialog" aria-modal="true">
     <div class="modal coach-sheet">
       <div class="sheet-head">
         <div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong style="font-size:0.96rem;">Jarvis Coach</strong>
+            <strong id="coach-sheet-title" style="font-size:0.96rem;">Jarvis Coach</strong>
             <span id="companion-poll-badge" class="badge" style="font-size:0.66rem;padding:2px 7px;display:none;">Companion · 3s</span>
           </div>
-          <div id="coach-status" style="font-size:0.74rem;color:var(--text-muted);">Voice Mic · TTS · Auto-Scheduling</div>
+          <div id="coach-status" style="font-size:0.74rem;color:var(--text-muted);">google/gemini-2.5-flash · Voice Mic · TTS</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;">
           <a id="companion-exit-btn" href="/" class="btn-ghost" style="display:none;height:30px;padding:0 9px;font-size:0.72rem;text-decoration:none;">Full App</a>
+          <button id="chat-clear-btn" class="btn-ghost" type="button" style="height:30px;padding:0 9px;font-size:0.72rem;" title="Clear current room messages">Clear</button>
           <button id="tts-btn" class="icon-btn tts-btn" type="button" title="Toggle voice reply (TTS)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg></button>
           <button id="lang-btn" class="btn-ghost" type="button" style="height:32px;padding:0 9px;font-size:0.72rem;">中/EN</button>
           <button id="coach-close-btn" class="icon-btn" type="button" data-close="coach-modal">×</button>
         </div>
       </div>
+      <div id="chat-room-bar" class="chat-room-bar">
+        <div id="chat-room-tabs" class="segmented" role="tablist" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);">
+          <button class="seg-btn active" type="button" data-chat-room="coach">Coach</button>
+          <button class="seg-btn" type="button" data-chat-room="reader">Reader</button>
+          <button class="seg-btn" type="button" data-chat-room="planner">Planner</button>
+        </div>
+      </div>
       <div id="companion-live-banner" class="companion-banner" style="display:none;"></div>
       <div id="coach-messages" class="sheet-messages"></div>
-      <div style="padding:0 16px 8px;display:flex;gap:6px;flex-wrap:wrap;">
-        <button id="open-quicklog-btn" class="pill" type="button">+ Quick Log</button>
-        <button class="pill" type="button" data-coach-prompt="Plan my week around gym and study">Plan my week</button>
-        <button class="pill" type="button" data-coach-prompt="Feeling energy 8/10 after 7.5h sleep, finished morning routine, and ate 600 kcal lunch">Multi-log EN</button>
-        <button class="pill" type="button" data-coach-prompt="剛喝了500ml水，練完胸推3組10下60公斤">繁中快速記錄</button>
-      </div>
+      <div id="coach-room-pills" style="padding:0 16px 8px;display:flex;gap:6px;flex-wrap:wrap;"></div>
       <form id="coach-form" class="sheet-composer">
         <input id="coach-input" class="input" style="flex:1;" type="text" placeholder="Type or tap mic in EN / 繁中…" autocomplete="off">
         <button id="mic-btn" class="icon-btn mic-btn" type="button" aria-label="Voice input"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg></button>
@@ -1326,6 +1329,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20270101_v6"></script>
+  <script src="/static/app.js?v=20270101_v7"></script>
 </body>
 </html>

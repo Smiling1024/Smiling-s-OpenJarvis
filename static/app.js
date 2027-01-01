@@ -60,6 +60,8 @@
     epTone: "formal_academic",
     calibratingMonth: "",
     scorecardTimer: null,
+    chatRoom: "coach",
+    chatCache: { coach: null, reader: null, planner: null },
   };
 
   function toast(msg, delay = 0) {
@@ -311,16 +313,97 @@
     renderSchedule();
   }
 
-  async function loadChat() {
-    const res = await api(`/api/chat?date=${encodeURIComponent(state.date)}`);
+  const CHAT_ROOM_META = {
+    coach: {
+      title: "Jarvis Coach",
+      welcome: "Coach Room ready. Log workouts, meals, water, sleep, or ask about habits & lapse lessons in EN or 繁中.",
+      placeholder: "Log habits, gym, food, or ask Coach…",
+      pills: [
+        { id: "open-quicklog-btn", label: "+ Quick Log", action: "quicklog" },
+        { label: "Multi-log EN", prompt: "Feeling energy 8/10 after 7.5h sleep, finished morning routine, and ate 600 kcal lunch" },
+        { label: "繁中快速記錄", prompt: "剛喝了500ml水，練完胸推3組10下60公斤" },
+        { label: "Check streak advice", prompt: "Analyze my current habit streaks and tell me where I need to tighten consistency." },
+      ],
+    },
+    reader: {
+      title: "Jarvis Reader",
+      welcome: "Reader Room ready. Share any webpage via Safari Companion or paste text/questions to summarize, translate, or extract insights.",
+      placeholder: "Ask about the shared webpage, summarize, or translate…",
+      pills: [
+        { label: "Summarize page", prompt: "Summarize the shared page and give 3 personalized takeaways based on my current goals and energy." },
+        { label: "翻譯重點 (繁中)", prompt: "請用繁體中文條列翻譯並整理這頁的重點與對我有用的行動建議。" },
+        { label: "Turn into task", prompt: "Convert the most important action item from this page into a scheduled task for today." },
+      ],
+    },
+    planner: {
+      title: "Jarvis Planner",
+      welcome: "Planner Room ready. Plan your Day, Week, Month, Quarter, or Year and auto-insert dated time-blocks directly into Plan.",
+      placeholder: "Plan my day/week, reprioritize deadlines, or break down goals…",
+      pills: [
+        { label: "Plan my day", prompt: "Plan my day with realistic time blocks based on my pending tasks and energy." },
+        { label: "Plan my week", prompt: "Plan my week around gym and study with specific dates and times" },
+        { label: "Reprioritize deadlines", prompt: "Review my Priority Radar deadlines and schedule urgent prep blocks this week." },
+      ],
+    },
+  };
+
+  function renderChatRoomUI() {
+    const room = state.chatRoom || "coach";
+    const meta = CHAT_ROOM_META[room] || CHAT_ROOM_META.coach;
+    document.querySelectorAll("[data-chat-room]").forEach((b) => b.classList.toggle("active", b.dataset.chatRoom === room));
+    if ($("coach-sheet-title")) $("coach-sheet-title").textContent = meta.title;
+    if ($("coach-input")) $("coach-input").placeholder = meta.placeholder;
+    const banner = $("companion-live-banner");
+    if (banner) {
+      if (room === "reader" && state.data?.latest_companion) {
+        banner.style.display = "flex";
+      } else if (room !== "reader") {
+        banner.style.display = "none";
+      }
+    }
+    const pillsWrap = $("coach-room-pills");
+    if (pillsWrap) {
+      pillsWrap.innerHTML = meta.pills
+        .map((p) =>
+          p.action === "quicklog"
+            ? `<button id="open-quicklog-btn" class="pill" type="button" data-open-quicklog="1">${esc(p.label)}</button>`
+            : `<button class="pill" type="button" data-coach-prompt="${esc(p.prompt)}">${esc(p.label)}</button>`
+        )
+        .join("");
+    }
+  }
+
+  function renderChatMessages(msgs, room = state.chatRoom) {
     const box = $("coach-messages");
+    if (!box) return;
     box.innerHTML = "";
-    const msgs = res.messages || [];
-    if (!msgs.length) {
-      appendMsg({ role: "assistant", content: "Ready. Ask me to plan your day/week or log meals, workouts, and sleep in EN or 繁中." });
+    const meta = CHAT_ROOM_META[room] || CHAT_ROOM_META.coach;
+    if (!msgs || !msgs.length) {
+      appendMsg({ role: "assistant", content: meta.welcome });
     } else {
       msgs.forEach(appendMsg);
     }
+  }
+
+  async function loadChat(room = state.chatRoom) {
+    const r = CHAT_ROOM_META[room] ? room : "coach";
+    renderChatRoomUI();
+    if (state.chatCache[r] !== null) {
+      renderChatMessages(state.chatCache[r], r);
+    }
+    const res = await api(`/api/chat?date=${encodeURIComponent(state.date)}&room=${encodeURIComponent(r)}`);
+    const msgs = res.messages || [];
+    state.chatCache[r] = msgs;
+    if (state.chatRoom === r) {
+      renderChatMessages(msgs, r);
+    }
+  }
+
+  async function setChatRoom(room) {
+    const r = CHAT_ROOM_META[room] ? room : "coach";
+    state.chatRoom = r;
+    renderChatRoomUI();
+    await loadChat(r);
   }
 
   function appendMsg(msg) {
@@ -3190,12 +3273,16 @@
         const res = await api("/api/companion-latest");
         const cap = res?.capture;
         if (!cap || !cap.id) return;
-        renderCompanionBanner(cap);
+        if (state.data) state.data.latest_companion = cap;
+        if (state.chatRoom === "reader") renderCompanionBanner(cap);
         if (Number(cap.id) > Number(state.companionLastId || 0)) {
           state.companionLastId = Number(cap.id);
-          if (state.data) state.data.latest_companion = cap;
+          await setChatRoom("reader");
           if ((cap.ai_advice || "").trim()) {
-            appendMsg({ role: "assistant", content: `📄 **Companion Loaded:** ${cap.title}\n\n${cap.ai_advice}` });
+            const msg = { role: "assistant", content: `📄 **Companion Loaded:** ${cap.title}\n\n${cap.ai_advice}` };
+            appendMsg(msg);
+            if (!Array.isArray(state.chatCache.reader)) state.chatCache.reader = [];
+            state.chatCache.reader.push(msg);
             return;
           }
           state.companionBusy = true;
@@ -3211,14 +3298,14 @@
             });
             typingEl.remove();
             if (adv.capture) renderCompanionBanner(adv.capture);
-            if (adv.assistant_message) {
-              appendMsg(adv.assistant_message);
-              if (adv.assistant_message.content) speak(adv.assistant_message.content);
-            } else if (adv.advice) {
-              appendMsg({ role: "assistant", content: adv.advice });
-              speak(adv.advice);
+            const msg = adv.assistant_message || (adv.advice ? { role: "assistant", content: adv.advice } : null);
+            if (msg) {
+              if (state.chatRoom === "reader") appendMsg(msg);
+              if (!Array.isArray(state.chatCache.reader)) state.chatCache.reader = [];
+              state.chatCache.reader.push(msg);
+              if (msg.content) speak(msg.content);
             }
-            toast("New Safari page analyzed by Jarvis ✓");
+            toast("New Safari page analyzed in Reader Room ✓");
           } catch (err) {
             typingEl.remove();
             toast(`Companion advice error: ${err.message}`);
@@ -3231,7 +3318,7 @@
 
     function startCompanionPoll() {
       if ($("companion-poll-badge")) $("companion-poll-badge").style.display = "inline-flex";
-      if (state.data?.latest_companion) renderCompanionBanner(state.data.latest_companion);
+      if (state.chatRoom === "reader" && state.data?.latest_companion) renderCompanionBanner(state.data.latest_companion);
       pollCompanionOnce();
       if (!state.companionPollTimer) {
         state.companionPollTimer = setInterval(pollCompanionOnce, 3000);
@@ -3249,9 +3336,28 @@
 
     $("coach-close-btn")?.addEventListener("click", () => stopCompanionPoll());
 
+    document.querySelectorAll("[data-chat-room]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setChatRoom(btn.dataset.chatRoom);
+      });
+    });
+
+    $("chat-clear-btn")?.addEventListener("click", async () => {
+      const r = state.chatRoom || "coach";
+      await api(`/api/chat?date=${encodeURIComponent(state.date)}&room=${encodeURIComponent(r)}`, { method: "DELETE" });
+      state.chatCache[r] = [];
+      renderChatMessages([], r);
+      toast(`Cleared ${CHAT_ROOM_META[r]?.title || r} history`);
+    });
+
     // Dashboard Coach Trigger + 3 Quick-Action Pills
-    const openCoach = (prefill = "") => {
+    const openCoach = (prefill = "", room = null) => {
       $("coach-modal").classList.add("open");
+      if (room && CHAT_ROOM_META[room]) {
+        setChatRoom(room);
+      } else {
+        renderChatRoomUI();
+      }
       if (prefill) $("coach-input").value = prefill;
       startCompanionPoll();
       setTimeout(() => $("coach-input").focus(), 100);
@@ -3260,7 +3366,7 @@
     $("dash-coach-trigger").addEventListener("click", () => openCoach());
 
     $("pill-close-day").addEventListener("click", () => {
-      openCoach("Help me close the day: review what I finished today and suggest a wind-down note.");
+      openCoach("Help me close the day: review what I finished today and suggest a wind-down note.", "coach");
       $("coach-form").requestSubmit();
     });
     $("pill-log-state").addEventListener("click", () => {
@@ -3280,12 +3386,22 @@
     });
 
     $("ai-auto-week-btn").addEventListener("click", () => {
-      openCoach("Plan my week around gym and study with specific dates and times");
+      openCoach("Plan my week around gym and study with specific dates and times", "planner");
       $("coach-form").requestSubmit();
     });
 
-    // Quick Log Tabs (Health / Study / Practice)
-    $("open-quicklog-btn").addEventListener("click", () => $("quicklog-modal").classList.add("open"));
+    // Quick Log & Room Prompt Delegation
+    $("coach-room-pills")?.addEventListener("click", (e) => {
+      if (e.target.closest("[data-open-quicklog]")) {
+        $("quicklog-modal").classList.add("open");
+        return;
+      }
+      const pBtn = e.target.closest("[data-coach-prompt]");
+      if (pBtn) {
+        $("coach-input").value = pBtn.dataset.coachPrompt || "";
+        $("coach-input").focus();
+      }
+    });
     document.querySelectorAll("[data-ql-sub]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const sub = btn.dataset.qlSub;
@@ -3864,7 +3980,6 @@
     });
 
     // Coach Sheet & Voice
-    document.querySelectorAll("[data-coach-prompt]").forEach((b) => b.addEventListener("click", () => { $("coach-input").value = b.dataset.coachPrompt; $("coach-input").focus(); }));
     $("tts-btn").classList.toggle("active", state.ttsEnabled);
     $("tts-btn").addEventListener("click", () => {
       state.ttsEnabled = !state.ttsEnabled;
@@ -3898,10 +4013,14 @@
       if (state.sending) return;
       const text = $("coach-input").value.trim();
       if (!text) return;
+      const activeRoom = state.chatRoom || "coach";
       state.sending = true;
       $("coach-send").disabled = true;
       $("coach-input").value = "";
-      appendMsg({ role: "user", content: text });
+      const uMsg = { role: "user", content: text };
+      if (!Array.isArray(state.chatCache[activeRoom])) state.chatCache[activeRoom] = [];
+      state.chatCache[activeRoom].push(uMsg);
+      appendMsg(uMsg);
 
       const typingEl = document.createElement("div");
       typingEl.className = "msg msg-assistant";
@@ -3910,9 +4029,15 @@
       $("coach-messages").scrollTop = $("coach-messages").scrollHeight;
 
       try {
-        const res = await api("/api/chat", { method: "POST", body: JSON.stringify({ date: state.date, message: text }) });
+        const res = await api("/api/chat", {
+          method: "POST",
+          body: JSON.stringify({ date: state.date, message: text, room: activeRoom }),
+        });
         typingEl.remove();
-        appendMsg(res.assistant_message);
+        if (res.assistant_message) {
+          state.chatCache[activeRoom].push(res.assistant_message);
+          if (state.chatRoom === activeRoom) appendMsg(res.assistant_message);
+        }
         if (res.today) { state.data = res.today; renderAll(res.today); }
         if (res.assistant_message?.content) speak(res.assistant_message.content);
         (res.assistant_message?.actions || []).slice(0, 4).forEach((a, i) => toast(a.label, i * 160));
@@ -3936,7 +4061,7 @@
         state.companionMode = true;
         document.body.classList.add("companion-mode");
         if ($("companion-exit-btn")) $("companion-exit-btn").style.display = "inline-flex";
-        openCoach();
+        openCoach("", "reader");
         return;
       }
       const tab = qp.get("tab");

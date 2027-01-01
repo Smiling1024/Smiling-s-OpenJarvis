@@ -1622,6 +1622,19 @@ body.companion-mode #coach-close-btn {
   }
 }
 
+/* ---- 3-Room AI Chat Tabs ---- */
+
+.chat-room-bar {
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.chat-room-bar .seg-btn {
+  height: 30px;
+  font-size: 0.78rem;
+}
+
+
 
 
 
