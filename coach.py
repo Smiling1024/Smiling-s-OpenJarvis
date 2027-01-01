@@ -75,109 +75,63 @@ def _hkt_now_banner() -> str:
 
 
 def _build_prompt(user_message: str, date_str: str, snapshot: dict[str, Any]) -> str:
-    tasks_brief = [
-        {"id": t["id"], "title": t["title"], "time": t["scheduled_time"], "completed": bool(t["completed"])}
-        for t in snapshot["tasks"]
-    ]
-    habits_brief = [
-        {
-            "id": h["id"],
-            "title": h["title"],
-            "period": h["routine_period"],
-            "completed": bool(h["completed"]),
-            "streak": h["streak"],
-        }
-        for h in snapshot["habits"]
-    ]
-    goals_brief = [
-        {
-            "id": g["id"],
-            "title": g["title"],
-            "timeframe": g["timeframe"],
-            "steps": [{"id": s["id"], "title": s["title"], "completed": bool(s["completed"])} for s in g["steps"]],
-        }
-        for g in snapshot["goals"]
-    ]
     ci = snapshot["checkin"]
     summary = snapshot["summary"]
     settings = snapshot["settings"]
 
-    lapsed_brief = [
-        {"target_name": x["target_name"], "target_type": x["target_type"], "days_lapsed": x["days_lapsed"]}
-        for x in (snapshot.get("lapsed_items") or [])[:5]
-    ]
-    early_brief = (snapshot.get("early_warnings") or [])[:4]
-    lessons_brief = [
-        {"target_name": l["target_name"], "reason": l["reason"], "solution": l["solution"]}
-        for l in (snapshot.get("lapse_lessons") or [])[:6]
-    ]
+    pending_tasks = [
+        f"{t['id']}:{t['title']}" + (f"@{t['scheduled_time']}" if t["scheduled_time"] else "")
+        for t in snapshot["tasks"]
+        if not t["completed"]
+    ][:8]
+    habits_compact = [
+        f"{h['id']}:{h['title']}({'done' if h['completed'] else 'todo'},{h['streak']}d)"
+        for h in snapshot["habits"]
+    ][:10]
+    goals_compact = [f"{g['id']}:{g['title']}" for g in snapshot["goals"]][:4]
 
-    context = {
-        "hkt_now": _hkt_now_banner(),
+    ctx: dict[str, Any] = {
         "date": date_str,
-        "calories_so_far": summary["calories"],
-        "calorie_goal": settings["calorie_goal"],
-        "water_ml_so_far": summary["water_ml"],
-        "water_goal_ml": settings["water_goal_ml"],
-        "workout_volume_kg_so_far": summary["workout_volume_kg"],
-        "compound_percentile": snapshot.get("compound_percentile"),
-        "lapsed_items_14d": lapsed_brief,
-        "early_dropoff_warnings": early_brief,
-        "past_lapse_lessons": lessons_brief,
-        "checkin": {
-            "mood": ci["mood"],
-            "energy": ci["energy"],
-            "sleep_hours": ci["sleep_hours"],
-            "sleep_quality": ci["sleep_quality"],
-        },
-        "tasks": tasks_brief,
-        "habits": habits_brief,
-        "goals": goals_brief,
+        "kcal": f"{summary['calories']}/{settings['calorie_goal']}",
+        "water_ml": f"{summary['water_ml']}/{settings['water_goal_ml']}",
+        "gym_kg": summary["workout_volume_kg"],
+        "state": f"mood {ci['mood']}/10, energy {ci['energy']}/10, sleep {ci['sleep_hours']}h",
+        "tasks_todo": pending_tasks,
+        "habits": habits_compact,
+        "goals": goals_compact,
     }
+    early = (snapshot.get("early_warnings") or [])[:2]
+    lapsed = (snapshot.get("lapsed_items") or [])[:2]
+    if early:
+        ctx["warnings"] = [
+            f"{w['target_name']}({w['days_missed']}d): {w['past_solution']}" for w in early
+        ]
+    elif lapsed:
+        ctx["paused_14d"] = [f"{x['target_name']}({x['days_lapsed']}d)" for x in lapsed]
 
-    return f"""You are LifeRebuild AI Coach, a warm, concise, accurate personal life OS assistant.
-{_hkt_now_banner()}
-You understand both English and Traditional Chinese (繁體中文). Always reply in the SAME language as the user's message.
+    return f"""You are LifeRebuild AI Coach. {_hkt_now_banner()}
+Reply concisely in the SAME language as the user (EN or 繁體中文).
+State: {json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))}
+User: {user_message}
 
-Current dashboard state (JSON):
-{json.dumps(context, ensure_ascii=False)}
-
-User message:
-{user_message}
-
-Return ONLY a single valid JSON object (no markdown fences, no commentary outside JSON) with this exact schema:
-{{
-  "reply": "Short, warm coaching reply summarizing every module updated or answering the user's question.",
-  "actions": [
-    // Include zero or more actions strictly matching these shapes:
-    // {{"type": "add_nutrition", "name": "Chicken Rice", "meal": "breakfast|lunch|dinner|snack", "calories": 650, "protein_g": 38, "carbs_g": 70, "fat_g": 20}}
-    // {{"type": "add_water", "amount_ml": 500}}
-    // {{"type": "add_workout", "exercise": "Bench Press", "sets": 3, "reps": 10, "weight_kg": 60, "notes": ""}}
-    // {{"type": "add_body_weight", "weight_kg": 72.4}}
-    // {{"type": "add_task", "title": "Gym: Push Day", "date": "{date_str}", "scheduled_time": "18:00", "duration_min": 60, "category": "fitness", "importance": 5, "deadline_date": "YYYY-MM-DD", "progress_pct": 0}}
-    // {{"type": "complete_task", "task_id": 1, "title_match": "partial title", "completed": true}}
-    // {{"type": "toggle_habit", "habit_id": 1, "title_match": "partial title", "completed": true}}
-    // {{"type": "complete_routine", "period": "morning|afternoon|evening", "completed": true}}
-    // {{"type": "update_checkin", "mood": 8, "energy": 8, "sleep_hours": 7.5, "sleep_quality": 8, "journal": "optional reflection text"}}
-    // {{"type": "add_study", "subject": "System Design", "duration_min": 45, "focus_rating": 8, "notes": ""}}
-    // {{"type": "add_practice", "skill_name": "Guitar", "duration_min": 30, "metric_value": 108, "metric_unit": "BPM", "notes": ""}}
-    // {{"type": "add_goal", "title": "Run 5K", "category": "fitness|wellness|learning|career|personal", "timeframe": "weekly|monthly|quarterly", "due_date": "YYYY-MM-DD", "steps": ["Step 1", "Step 2"]}}
-    // {{"type": "add_goal_step", "goal_id": 1, "title": "Next milestone step"}}
-    // {{"type": "complete_goal_step", "step_id": 1, "title_match": "partial step title", "completed": true}}
-  ]
-}}
-
-Rules:
-- Emit one action per item for multi-part messages across ANY combination of modules (e.g., sleep + energy + morning routine + lunch -> update_checkin + complete_routine + add_nutrition).
-- If the user asks to plan their day or week (e.g., "Plan my week around gym and study"), emit multiple `add_task` actions with exact `date` ("YYYY-MM-DD", starting from {date_str}), `scheduled_time` ("HH:MM"), `duration_min`, and `category` so they populate the Schedule calendar directly.
-- For `update_checkin`, only include the fields explicitly mentioned or clearly implied by the user (mood 1-10, energy 1-10, sleep_hours 0-16, sleep_quality 1-10, journal text).
-- Estimate sensible macros/calories when the user mentions food without exact numbers (e.g. 600 kcal lunch -> estimate P/C/F summing to ~600 kcal).
-- Convert units accurately (0.5L / 500cc -> 500 ml, 1 cup -> 250 ml, lbs -> kg rounded to 0.5).
-- If the user says "finished morning routine" / "完成晨間例行", emit `complete_routine` with `period: "morning"`.
-- If `early_dropoff_warnings` is non-empty, naturally reference the user's saved `past_reason` and `past_solution` from `past_lapse_lessons` to help them avoid repeating that drop-off pattern.
-- If `lapsed_items_14d` is non-empty and the user is chatting/checking in (not in Rest Mode), gently check in on why that habit/Gym routine paused and remind them they can save a reflection lesson.
-- If the user only asks a question with nothing to log, return `"actions": []`.
-- Output strict JSON only."""
+Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
+Action shapes (0+ items):
+- add_nutrition: name, meal(breakfast|lunch|dinner|snack), calories, protein_g, carbs_g, fat_g
+- add_water: amount_ml
+- add_workout: exercise, sets, reps, weight_kg, notes
+- add_body_weight: weight_kg
+- add_task: title, date({date_str}), scheduled_time(HH:MM), duration_min, category(focus|fitness|nutrition|wellness|personal), importance(1-10), deadline_date, progress_pct
+- complete_task: task_id|title_match, completed
+- toggle_habit: habit_id|title_match, completed
+- complete_routine: period(morning|afternoon|evening), completed
+- update_checkin: mood, energy, sleep_hours, sleep_quality, journal
+- add_study: subject, duration_min, focus_rating, notes
+- add_practice: skill_name, duration_min, metric_value, metric_unit, notes
+- add_goal: title, category, timeframe, due_date, steps[]
+- add_goal_step: goal_id, title
+- complete_goal_step: step_id|title_match, completed
+Example: User "drank 500ml water" -> {"reply":"Logged 500ml water.","actions":[{"type":"add_water","amount_ml":500}]}.
+Estimate macros if food has no exact kcal; convert L/cups/lbs; if planning week/day emit dated add_task slots; if pure Q&A return actions:[]."""
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
@@ -553,7 +507,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 12) -> str:
     candidates = [
         env_model,
         "google/gemini-2.0-flash-exp:free",
-        "qwen/qwen3-32b:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
         "openrouter/free",
     ]
     models = [m for m in dict.fromkeys(candidates) if m and m not in _DEAD_OPENROUTER_MODELS]

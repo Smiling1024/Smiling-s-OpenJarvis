@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -102,6 +103,7 @@ def validate_date(date_str: str | None) -> str:
 
 
 app = FastAPI(title="LifeRebuild Jarvis OS", version="3.0.0")
+app.add_middleware(GZipMiddleware, minimum_size=500)
 
 
 @app.middleware("http")
@@ -493,20 +495,23 @@ def update_goals_settings(payload: GoalsSettingsUpdate) -> dict[str, Any]:
 # ---- Tasks & Reordering ----
 
 @app.post("/api/tasks")
-def create_task(payload: TaskCreate) -> dict[str, Any]:
+def create_task(payload: TaskCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     dl = validate_date(payload.deadline_date) if payload.deadline_date.strip() else ""
     prog = 100 if payload.progress_pct >= 100 else payload.progress_pct
     done = 1 if prog >= 100 else 0
     with get_conn() as conn:
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (ds,)).fetchone()[0]
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO tasks (date, title, scheduled_time, duration_min, category, importance, deadline_date, progress_pct, sort_order, completed)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (ds, payload.title.strip(), payload.scheduled_time.strip(), payload.duration_min, payload.category, payload.importance, dl, prog, max_order + 1, done),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id}
     return get_today_snapshot(ds)
 
 
@@ -524,6 +529,7 @@ def update_task(
     task_id: int,
     payload: TaskUpdate,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -567,17 +573,25 @@ def update_task(
             values.append(task_id)
             conn.execute(f"UPDATE tasks SET {', '.join(fields)} WHERE id = ?", values)
         ds = validate_date(date_param) if date_param else row["date"]
+    if lite:
+        return {"ok": True, "id": task_id}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/tasks/{task_id}")
-def delete_task(task_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_task(
+    task_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Task not found")
         conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         ds = validate_date(date_param) if date_param else row["date"]
+    if lite:
+        return {"ok": True, "id": task_id}
     return get_today_snapshot(ds)
 
 
@@ -642,7 +656,11 @@ def update_rest_mode(payload: RestModeUpdate) -> dict[str, Any]:
 
 
 @app.post("/api/habits")
-def create_habit(payload: HabitCreate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def create_habit(
+    payload: HabitCreate,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     rec = _normalize_recurrence(payload.recurrence)
     tiers = [t.strip()[:80] for t in payload.difficulty_tiers if t.strip()][:5]
@@ -650,7 +668,7 @@ def create_habit(payload: HabitCreate, date_param: str | None = Query(default=No
     log_cat = payload.log_category if payload.log_category is not None else infer_habit_log_category(payload.title)
     with get_conn() as conn:
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM habits").fetchone()[0]
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO habits (title, icon, color, target_label, routine_period, recurrence, scheduled_time, bare_minimum, difficulty_tier, difficulty_tiers_json, log_category, sort_order)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -670,11 +688,19 @@ def create_habit(payload: HabitCreate, date_param: str | None = Query(default=No
                 max_order + 1,
             ),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id, "log_category": log_cat}
     return get_today_snapshot(ds)
 
 
 @app.patch("/api/habits/{habit_id}")
-def update_habit(habit_id: int, payload: HabitUpdate, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def update_habit(
+    habit_id: int,
+    payload: HabitUpdate,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM habits WHERE id = ? AND active = 1", (habit_id,)).fetchone()
@@ -708,6 +734,8 @@ def update_habit(habit_id: int, payload: HabitUpdate, date_param: str | None = Q
             """,
             (title, target_label, routine_period, recurrence, scheduled_time, bare_minimum, tier_num, tiers_json, log_cat, habit_id),
         )
+    if lite:
+        return {"ok": True, "id": habit_id}
     return get_today_snapshot(ds)
 
 
@@ -736,7 +764,7 @@ def complete_routine(payload: RoutineComplete) -> dict[str, Any]:
 
 
 @app.post("/api/habits/{habit_id}/toggle")
-def toggle_habit(habit_id: int, payload: HabitToggle) -> dict[str, Any]:
+def toggle_habit(habit_id: int, payload: HabitToggle, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         exists = conn.execute(
@@ -762,21 +790,30 @@ def toggle_habit(habit_id: int, payload: HabitToggle) -> dict[str, Any]:
             )
         else:
             conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (habit_id, ds))
-    snap = get_today_snapshot(ds)
-    snap["toggled_habit"] = {
+    toggled = {
         "id": habit_id,
         "title": exists["title"],
         "completed": bool(target),
         "log_category": (exists["log_category"] or "none").lower(),
     }
+    if lite:
+        return {"ok": True, "toggled_habit": toggled}
+    snap = get_today_snapshot(ds)
+    snap["toggled_habit"] = toggled
     return snap
 
 
 @app.delete("/api/habits/{habit_id}")
-def delete_habit(habit_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_habit(
+    habit_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
         conn.execute("DELETE FROM habits WHERE id = ?", (habit_id,))
+    if lite:
+        return {"ok": True, "id": habit_id}
     return get_today_snapshot(ds)
 
 
@@ -1213,13 +1250,16 @@ def upsert_body_weight(payload: BodyWeightUpdate) -> dict[str, Any]:
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_exercise_progression()}
 
 @app.post("/api/workouts")
-def create_workout(payload: WorkoutCreate) -> dict[str, Any]:
+def create_workout(payload: WorkoutCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO workouts (date, exercise, sets, reps, weight_kg, notes) VALUES (?, ?, ?, ?, ?, ?)",
             (ds, payload.exercise.strip(), payload.sets, payload.reps, round(payload.weight_kg, 1), payload.notes.strip()),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id}
     return get_today_snapshot(ds)
 
 
@@ -1315,23 +1355,29 @@ async def workout_ai_progression(date_param: str | None = Query(default=None, al
 
 
 @app.delete("/api/workouts/{workout_id}")
-def delete_workout(workout_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_workout(
+    workout_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date FROM workouts WHERE id = ?", (workout_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Workout not found")
         conn.execute("DELETE FROM workouts WHERE id = ?", (workout_id,))
         ds = validate_date(date_param) if date_param else row["date"]
+    if lite:
+        return {"ok": True, "id": workout_id}
     return get_today_snapshot(ds)
 
 
 # ---- Nutrition & Water ----
 
 @app.post("/api/nutrition")
-def create_nutrition(payload: NutritionCreate) -> dict[str, Any]:
+def create_nutrition(payload: NutritionCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO nutrition_logs (date, name, meal, calories, protein_g, carbs_g, fat_g) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 ds,
@@ -1343,25 +1389,37 @@ def create_nutrition(payload: NutritionCreate) -> dict[str, Any]:
                 round(payload.fat_g, 1),
             ),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/nutrition/{log_id}")
-def delete_nutrition(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_nutrition(
+    log_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date FROM nutrition_logs WHERE id = ?", (log_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Nutrition log not found")
         conn.execute("DELETE FROM nutrition_logs WHERE id = ?", (log_id,))
         ds = validate_date(date_param) if date_param else row["date"]
+    if lite:
+        return {"ok": True, "id": log_id}
     return get_today_snapshot(ds)
 
 
 @app.post("/api/water")
-def create_water(payload: WaterCreate) -> dict[str, Any]:
+def create_water(payload: WaterCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
-        conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (ds, payload.amount_ml))
+        cur = conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (ds, payload.amount_ml))
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id}
     return get_today_snapshot(ds)
 
 
@@ -1379,24 +1437,33 @@ def delete_water(log_id: int, date_param: str | None = Query(default=None, alias
 # ---- Study Sessions & Selectable Practice Progression ----
 
 @app.post("/api/study")
-def create_study_log(payload: StudyCreate) -> dict[str, Any]:
+def create_study_log(payload: StudyCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO study_logs (date, subject, duration_min, focus_rating, notes) VALUES (?, ?, ?, ?, ?)",
             (ds, payload.subject.strip(), payload.duration_min, payload.focus_rating, payload.notes.strip()),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id}
     return get_today_snapshot(ds)
 
 
 @app.delete("/api/study/{study_id}")
-def delete_study_log(study_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_study_log(
+    study_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date FROM study_logs WHERE id = ?", (study_id,)).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Study log not found")
         conn.execute("DELETE FROM study_logs WHERE id = ?", (study_id,))
         ds = validate_date(date_param) if date_param else row["date"]
+    if lite:
+        return {"ok": True, "id": study_id}
     return get_today_snapshot(ds)
 
 
@@ -1423,7 +1490,7 @@ def create_practice_skill(payload: PracticeSkillCreate, date_param: str | None =
 
 
 @app.post("/api/practice/logs")
-def create_practice_log(payload: PracticeLogCreate) -> dict[str, Any]:
+def create_practice_log(payload: PracticeLogCreate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     sname = payload.skill_name.strip()
     unit = payload.metric_unit.strip() or "score"
@@ -1441,18 +1508,25 @@ def create_practice_log(payload: PracticeLogCreate) -> dict[str, Any]:
             canonical = row["name"]
             if not payload.metric_unit.strip():
                 unit = row["metric_unit"]
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO practice_logs (skill_id, skill_name, date, duration_min, metric_value, metric_unit, notes)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (skill_id, canonical, ds, payload.duration_min, round(float(payload.metric_value), 2), unit, payload.notes.strip()),
         )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+    if lite:
+        return {"ok": True, "id": new_id, "skill_name": canonical, "metric_unit": unit}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(canonical)}
 
 
 @app.delete("/api/practice/logs/{log_id}")
-def delete_practice_log(log_id: int, date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def delete_practice_log(
+    log_id: int,
+    date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
     with get_conn() as conn:
         row = conn.execute("SELECT date, skill_name FROM practice_logs WHERE id = ?", (log_id,)).fetchone()
         if row is None:
@@ -1460,13 +1534,15 @@ def delete_practice_log(log_id: int, date_param: str | None = Query(default=None
         conn.execute("DELETE FROM practice_logs WHERE id = ?", (log_id,))
         ds = validate_date(date_param) if date_param else row["date"]
         sname = row["skill_name"]
+    if lite:
+        return {"ok": True, "id": log_id}
     return {"ok": True, "today": get_today_snapshot(ds), "progression": get_practice_progression(sname)}
 
 
 # ---- Mood, Sleep & Energy Check-ins ----
 
 @app.put("/api/checkin")
-def upsert_checkin(payload: CheckinUpdate) -> dict[str, Any]:
+def upsert_checkin(payload: CheckinUpdate, lite: bool = Query(default=False)) -> dict[str, Any]:
     ds = validate_date(payload.date)
     with get_conn() as conn:
         conn.execute(
@@ -1483,6 +1559,8 @@ def upsert_checkin(payload: CheckinUpdate) -> dict[str, Any]:
             """,
             (ds, payload.mood, payload.energy, round(payload.sleep_hours, 1), payload.sleep_quality, payload.journal.strip()),
         )
+    if lite:
+        return {"ok": True, "date": ds}
     return get_today_snapshot(ds)
 
 
@@ -1538,6 +1616,7 @@ def update_goal_step(
     step_id: int,
     payload: GoalStepUpdate,
     date_param: str | None = Query(default=None, alias="date"),
+    lite: bool = Query(default=False),
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
@@ -1548,6 +1627,8 @@ def update_goal_step(
             conn.execute("UPDATE goal_steps SET completed = ? WHERE id = ?", (1 if payload.completed else 0, step_id))
         if payload.title is not None:
             conn.execute("UPDATE goal_steps SET title = ? WHERE id = ?", (payload.title.strip(), step_id))
+    if lite:
+        return {"ok": True, "id": step_id}
     return get_today_snapshot(ds)
 
 
@@ -1655,6 +1736,19 @@ def download_fast_zip() -> FileResponse:
         zip_path,
         media_type="application/zip",
         filename="jarvis-fast.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/jarvis-instant.zip")
+def download_instant_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-instant.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-instant.zip",
         headers={"Cache-Control": "no-store"},
     )
 
