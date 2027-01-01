@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import calendar
 import json
+import math
 import os
 import re
 import shutil
@@ -623,6 +625,21 @@ def init_db(today_str: str | None = None) -> None:
                 page_text TEXT NOT NULL DEFAULT '',
                 ai_advice TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS monthly_benchmarks (
+                month TEXT PRIMARY KEY,
+                locked INTEGER NOT NULL DEFAULT 1,
+                study_hours_a REAL NOT NULL DEFAULT 45.0,
+                gym_sessions_a INTEGER NOT NULL DEFAULT 12,
+                habits_rate_a REAL NOT NULL DEFAULT 85.0,
+                nutrition_days_a INTEGER NOT NULL DEFAULT 18,
+                savings_rate_a REAL NOT NULL DEFAULT 25.0,
+                sleep_hours_a REAL NOT NULL DEFAULT 7.5,
+                mood_score_a REAL NOT NULL DEFAULT 7.5,
+                calibration_note TEXT NOT NULL DEFAULT '',
+                basis_json TEXT NOT NULL DEFAULT '{}',
+                locked_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
             CREATE INDEX IF NOT EXISTS idx_tasks_date ON tasks(date);
@@ -2150,6 +2167,15 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             precomputed_streaks=precomputed_streaks,
             settings=settings,
         )
+        monthly_benchmark = get_locked_monthly_benchmark(conn, date_str[:7])
+        monthly_scorecard = compute_live_monthly_scorecard(
+            conn,
+            date_str,
+            benchmark=monthly_benchmark,
+            settings=settings,
+            habit_dates_map=habit_dates_map,
+            rest_mode=rest_mode,
+        )
 
         start_7d = (date.fromisoformat(date_str) - timedelta(days=6)).isoformat()
         gym_7d = conn.execute(
@@ -2216,6 +2242,8 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             "body_weight": body_weight,
             "monthly_review": monthly_review,
             "monthly_metrics": monthly_metrics_preview,
+            "monthly_benchmark": monthly_benchmark,
+            "monthly_scorecard": monthly_scorecard,
             "finance": get_finance_snapshot(conn, date_str),
             "sentinel": get_sentinel_state(conn),
             "email_alerts": get_active_email_alerts(conn),
@@ -3009,6 +3037,633 @@ def save_companion_capture(title: str, url: str, page_text: str) -> dict[str, An
             "DELETE FROM companion_captures WHERE id NOT IN (SELECT id FROM companion_captures ORDER BY id DESC LIMIT 30)"
         )
     return dict(row) if row is not None else {"id": cid, "title": t, "url": u, "page_text": txt, "ai_advice": "", "created_at": ""}
+
+
+# ---- Autonomous AI Monthly Benchmarks & Live Objective Scorecard ----
+
+_SCORECARD_GRADE_SCORES = {
+    "A+": 12, "A": 11, "A-": 10,
+    "B+": 9, "B": 8, "B-": 7,
+    "C+": 6, "C": 5, "C-": 4,
+    "D": 2, "F": 1,
+}
+
+
+def _scorecard_avg_to_grade(avg_score: float) -> str:
+    best = "B"
+    best_diff = 99.0
+    for g, s in _SCORECARD_GRADE_SCORES.items():
+        diff = abs(s - avg_score)
+        if diff < best_diff:
+            best_diff = diff
+            best = g
+    return best
+
+
+def _grade_cumulative_mtd(cur: float, target_a: float, days_elapsed: int, days_in_month: int) -> str:
+    if cur <= 0 or target_a <= 0:
+        return "F"
+    full_ratio = cur / target_a
+    if full_ratio >= 1.15:
+        return "A+"
+    if full_ratio >= 1.00:
+        return "A"
+    expected_mtd = target_a * (max(1, days_elapsed) / max(1, days_in_month))
+    pace_ratio = cur / max(0.01, expected_mtd)
+    if pace_ratio >= 1.00:
+        return "A-"
+    if pace_ratio >= 0.90:
+        return "B+"
+    if pace_ratio >= 0.80:
+        return "B"
+    if pace_ratio >= 0.70:
+        return "B-"
+    if pace_ratio >= 0.58:
+        return "C+"
+    if pace_ratio >= 0.45:
+        return "C"
+    if pace_ratio >= 0.32:
+        return "C-"
+    if pace_ratio >= 0.15:
+        return "D"
+    return "F"
+
+
+def _grade_rate_ratio(ratio: float, has_data: bool, allow_a: bool = True) -> str:
+    if not has_data or ratio <= 0:
+        return "F"
+    if ratio >= 1.12 and allow_a:
+        return "A+"
+    if ratio >= 1.00 and allow_a:
+        return "A"
+    if ratio >= 0.93:
+        return "A-"
+    if ratio >= 0.85:
+        return "B+"
+    if ratio >= 0.77:
+        return "B"
+    if ratio >= 0.68:
+        return "B-"
+    if ratio >= 0.58:
+        return "C+"
+    if ratio >= 0.46:
+        return "C"
+    if ratio >= 0.34:
+        return "C-"
+    if ratio >= 0.18:
+        return "D"
+    return "F"
+
+
+def get_locked_monthly_benchmark(conn: sqlite3.Connection, month_key: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT month, locked, study_hours_a, gym_sessions_a, habits_rate_a,
+               nutrition_days_a, savings_rate_a, sleep_hours_a, mood_score_a,
+               calibration_note, basis_json, locked_at
+        FROM monthly_benchmarks
+        WHERE month = ?
+        """,
+        (month_key,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        basis = json.loads(row["basis_json"] or "{}")
+    except json.JSONDecodeError:
+        basis = {}
+    return {
+        "month": row["month"],
+        "locked": bool(row["locked"]),
+        "study_hours_a": round(float(row["study_hours_a"] or 45.0), 1),
+        "gym_sessions_a": int(row["gym_sessions_a"] or 12),
+        "habits_rate_a": round(float(row["habits_rate_a"] or 85.0), 1),
+        "nutrition_days_a": int(row["nutrition_days_a"] or 18),
+        "savings_rate_a": round(float(row["savings_rate_a"] or 25.0), 1),
+        "sleep_hours_a": round(float(row["sleep_hours_a"] or 7.5), 1),
+        "mood_score_a": round(float(row["mood_score_a"] or 7.5), 1),
+        "calibration_note": row["calibration_note"] or "",
+        "basis": basis,
+        "locked_at": row["locked_at"] or "",
+    }
+
+
+def save_locked_monthly_benchmark(conn: sqlite3.Connection, month_key: str, data: dict[str, Any]) -> dict[str, Any]:
+    """Persist and permanently lock AI-calibrated monthly benchmarks (idempotent, never overwrites)."""
+    existing = get_locked_monthly_benchmark(conn, month_key)
+    if existing is not None:
+        return existing
+    conn.execute(
+        """
+        INSERT INTO monthly_benchmarks (
+            month, locked, study_hours_a, gym_sessions_a, habits_rate_a,
+            nutrition_days_a, savings_rate_a, sleep_hours_a, mood_score_a,
+            calibration_note, basis_json, locked_at
+        )
+        VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(month) DO NOTHING
+        """,
+        (
+            month_key,
+            round(float(data.get("study_hours_a") or 45.0), 1),
+            int(data.get("gym_sessions_a") or 12),
+            round(float(data.get("habits_rate_a") or 85.0), 1),
+            int(data.get("nutrition_days_a") or 18),
+            round(float(data.get("savings_rate_a") or 25.0), 1),
+            round(float(data.get("sleep_hours_a") or 7.5), 1),
+            round(float(data.get("mood_score_a") or 7.5), 1),
+            str(data.get("calibration_note") or "").strip(),
+            json.dumps(data.get("basis") or {}, ensure_ascii=False),
+        ),
+    )
+    return get_locked_monthly_benchmark(conn, month_key) or {}
+
+
+def gather_calendar_month_metrics(
+    conn: sqlite3.Connection,
+    date_str: str,
+    settings: dict[str, Any] | None = None,
+    habit_dates_map: dict[int, set[str]] | None = None,
+    rest_mode: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Aggregate current calendar month-to-date metrics across all 6 objective scorecard domains."""
+    anchor = date.fromisoformat(date_str)
+    month_key = date_str[:7]
+    month_start = anchor.replace(day=1)
+    days_in_month = calendar.monthrange(anchor.year, anchor.month)[1]
+    days_elapsed = anchor.day
+    days_remaining = max(0, days_in_month - days_elapsed)
+    start_str = month_start.isoformat()
+
+    if settings is None:
+        settings = get_settings(conn)
+    if rest_mode is None:
+        rest_mode = _get_rest_status(conn, date_str)
+    r_on = bool(rest_mode.get("active") and rest_mode.get("start_date") and rest_mode.get("end_date"))
+    r_st = rest_mode.get("start_date") or ""
+    r_en = rest_mode.get("end_date") or ""
+
+    # 1. Study Hours
+    st_rows = conn.execute(
+        "SELECT duration_min, focus_rating FROM study_logs WHERE date BETWEEN ? AND ?",
+        (start_str, date_str),
+    ).fetchall()
+    study_min = sum(int(r["duration_min"] or 0) for r in st_rows)
+    study_hours = round(study_min / 60.0, 1)
+    study_focus = round(sum(float(r["focus_rating"] or 0) for r in st_rows) / len(st_rows), 1) if st_rows else 0.0
+
+    # 2. Gym Sessions
+    wo_rows = conn.execute(
+        "SELECT date, sets, reps, weight_kg FROM workouts WHERE date BETWEEN ? AND ?",
+        (start_str, date_str),
+    ).fetchall()
+    gym_sessions = len({r["date"] for r in wo_rows})
+    gym_volume_kg = round(sum(float(r["sets"]) * float(r["reps"]) * (float(r["weight_kg"]) or 1.0) for r in wo_rows), 1)
+
+    # 3. Routines Consistency
+    h_rows = conn.execute("SELECT id, recurrence FROM habits WHERE active = 1").fetchall()
+    if habit_dates_map is None:
+        hlog_rows = conn.execute(
+            "SELECT habit_id, date FROM habit_logs WHERE completed = 1 AND date BETWEEN ? AND ?",
+            (start_str, date_str),
+        ).fetchall()
+        hd_map: dict[int, set[str]] = {}
+        for r in hlog_rows:
+            hd_map.setdefault(int(r["habit_id"]), set()).add(r["date"])
+    else:
+        hd_map = habit_dates_map
+
+    expected_mtd = 0
+    done_mtd = 0
+    remaining_expected = 0
+    for h in h_rows:
+        hid = int(h["id"])
+        rec = (h["recurrence"] or "daily") or "daily"
+        done_set = hd_map.get(hid, set())
+        for d_off in range(days_in_month):
+            cds = (month_start + timedelta(days=d_off)).isoformat()
+            if not _habit_applies_to_date(rec, cds):
+                continue
+            is_rest_freeze = r_on and (r_st <= cds <= r_en) and rest_mode.get("strategy") == "freeze"
+            if cds <= date_str:
+                if cds in done_set:
+                    done_mtd += 1
+                    expected_mtd += 1
+                elif not is_rest_freeze:
+                    expected_mtd += 1
+            else:
+                if not is_rest_freeze:
+                    remaining_expected += 1
+    habit_rate_pct = min(100.0, round((done_mtd / expected_mtd) * 100.0, 1)) if expected_mtd > 0 else 0.0
+
+    # 4. Nutrition / Protein Goal Days
+    protein_goal = float(settings.get("protein_goal") or 140)
+    calorie_goal = float(settings.get("calorie_goal") or 2100)
+    nut_rows = conn.execute(
+        """
+        SELECT date, SUM(calories) AS cal, SUM(protein_g) AS p
+        FROM nutrition_logs
+        WHERE date BETWEEN ? AND ?
+        GROUP BY date
+        """,
+        (start_str, date_str),
+    ).fetchall()
+    nut_days_logged = len(nut_rows)
+    protein_goal_days = sum(1 for r in nut_rows if float(r["p"] or 0) >= protein_goal)
+    avg_protein_g = round(sum(float(r["p"] or 0) for r in nut_rows) / nut_days_logged, 1) if nut_days_logged else 0.0
+    avg_calories = round(sum(float(r["cal"] or 0) for r in nut_rows) / nut_days_logged) if nut_days_logged else 0
+
+    # 5. Savings Rate
+    fin_row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN tx_type = 'income' THEN amount ELSE 0 END), 0) AS inc,
+            COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN amount ELSE 0 END), 0) AS exp,
+            COALESCE(SUM(CASE WHEN tx_type = 'savings' THEN amount ELSE 0 END), 0) AS sav
+        FROM finance_transactions
+        WHERE substr(date, 1, 7) = ?
+        """,
+        (month_key,),
+    ).fetchone()
+    m_inc = round(float(fin_row["inc"] or 0), 2)
+    m_exp = round(float(fin_row["exp"] or 0), 2)
+    m_sav = round(float(fin_row["sav"] or 0), 2)
+    savings_rate_pct = round((m_sav / m_inc) * 100.0, 1) if m_inc > 0 else 0.0
+
+    # 6. Sleep & Mood
+    ci_rows = conn.execute(
+        "SELECT mood, energy, sleep_hours FROM checkins WHERE date BETWEEN ? AND ?",
+        (start_str, date_str),
+    ).fetchall()
+    ci_days = len(ci_rows)
+    avg_sleep = round(sum(float(r["sleep_hours"] or 0) for r in ci_rows) / ci_days, 1) if ci_days else 0.0
+    avg_mood = round(sum(float(r["mood"] or 0) for r in ci_rows) / ci_days, 1) if ci_days else 0.0
+    avg_energy = round(sum(float(r["energy"] or 0) for r in ci_rows) / ci_days, 1) if ci_days else 0.0
+
+    return {
+        "month": month_key,
+        "month_start": start_str,
+        "anchor_date": date_str,
+        "days_in_month": days_in_month,
+        "days_elapsed": days_elapsed,
+        "days_remaining": days_remaining,
+        "study": {"hours": study_hours, "sessions": len(st_rows), "avg_focus": study_focus},
+        "gym": {"sessions": gym_sessions, "volume_kg": gym_volume_kg},
+        "habits": {
+            "rate_pct": habit_rate_pct,
+            "done_checks": done_mtd,
+            "expected_checks": expected_mtd,
+            "remaining_expected_checks": remaining_expected,
+            "active_count": len(h_rows),
+        },
+        "nutrition": {
+            "protein_goal_days": protein_goal_days,
+            "days_logged": nut_days_logged,
+            "protein_goal": round(protein_goal, 1),
+            "calorie_goal": round(calorie_goal),
+            "avg_protein_g": avg_protein_g,
+            "avg_calories": avg_calories,
+        },
+        "finance": {
+            "savings_rate_pct": savings_rate_pct,
+            "month_income": m_inc,
+            "month_savings": m_sav,
+            "month_expense": m_exp,
+        },
+        "wellbeing": {
+            "days_logged": ci_days,
+            "avg_sleep_hours": avg_sleep,
+            "avg_mood": avg_mood,
+            "avg_energy": avg_energy,
+        },
+    }
+
+
+def gather_calibration_context(
+    conn: sqlite3.Connection,
+    date_str: str,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Gather previous month actuals, active Annual/Quarterly goals, habit difficulty tiers, and sleep/energy baseline."""
+    anchor = date.fromisoformat(date_str)
+    first_of_cur = anchor.replace(day=1)
+    prev_end = first_of_cur - timedelta(days=1)
+    prev_month_metrics = gather_calendar_month_metrics(conn, prev_end.isoformat(), settings=settings)
+
+    # Also inspect rolling 14-day sleep & energy baseline right before anchor
+    start_14d = (anchor - timedelta(days=14)).isoformat()
+    end_prev = (anchor - timedelta(days=1)).isoformat() if anchor > date(2000, 1, 1) else date_str
+    ci_14 = conn.execute(
+        "SELECT mood, energy, sleep_hours FROM checkins WHERE date BETWEEN ? AND ?",
+        (start_14d, date_str),
+    ).fetchall()
+    n14 = len(ci_14)
+    baseline_14d = {
+        "days_logged": n14,
+        "avg_sleep_hours": round(sum(float(r["sleep_hours"] or 0) for r in ci_14) / n14, 1) if n14 else 0.0,
+        "avg_energy": round(sum(float(r["energy"] or 0) for r in ci_14) / n14, 1) if n14 else 0.0,
+        "avg_mood": round(sum(float(r["mood"] or 0) for r in ci_14) / n14, 1) if n14 else 0.0,
+    }
+
+    # Active Annual / Quarterly / Monthly goals
+    g_rows = conn.execute(
+        """
+        SELECT id, title, category, timeframe, due_date
+        FROM goals
+        WHERE archived = 0
+        ORDER BY CASE timeframe WHEN 'annual' THEN 1 WHEN 'quarterly' THEN 2 WHEN 'monthly' THEN 3 ELSE 4 END, id DESC
+        LIMIT 12
+        """
+    ).fetchall()
+    active_goals = [dict(r) for r in g_rows]
+
+    # Current habit difficulty tiers
+    h_rows = conn.execute(
+        "SELECT title, recurrence, difficulty_tier, difficulty_tiers_json, bare_minimum FROM habits WHERE active = 1 ORDER BY sort_order, id"
+    ).fetchall()
+    habit_tiers = []
+    for h in h_rows[:12]:
+        try:
+            tiers = json.loads(h["difficulty_tiers_json"] or "[]")
+        except json.JSONDecodeError:
+            tiers = []
+        t_idx = max(1, int(h["difficulty_tier"] or 1))
+        t_lbl = tiers[t_idx - 1] if tiers and t_idx <= len(tiers) else ""
+        habit_tiers.append({
+            "title": h["title"],
+            "tier": t_idx,
+            "tiers_total": len(tiers),
+            "tier_label": t_lbl,
+            "recurrence": h["recurrence"],
+        })
+
+    if settings is None:
+        settings = get_settings(conn)
+
+    # Also compute prior 30-day rolling snapshot up to yesterday in case prev calendar month was empty
+    prev_30_metrics = gather_monthly_review_metrics(conn, end_prev, settings=settings)
+
+    return {
+        "target_month": date_str[:7],
+        "previous_month": prev_month_metrics,
+        "prior_30d_summary": {
+            "study_hours": prev_30_metrics["study"]["total_hours"],
+            "gym_sessions": prev_30_metrics["gym"]["sessions"],
+            "habits_rate_pct": prev_30_metrics["habits"]["avg_rate_pct"],
+            "nutrition_days_logged": prev_30_metrics["nutrition"]["days_logged"],
+            "avg_protein_g": prev_30_metrics["nutrition"]["avg_protein_g"],
+            "avg_sleep_hours": prev_30_metrics["wellbeing"]["avg_sleep_hours"],
+            "avg_energy": prev_30_metrics["wellbeing"]["avg_energy"],
+        },
+        "recent_14d_baseline": baseline_14d,
+        "active_goals": active_goals,
+        "habit_tiers": habit_tiers,
+        "daily_targets": {
+            "calorie_goal": settings.get("calorie_goal"),
+            "protein_goal": settings.get("protein_goal"),
+        },
+    }
+
+
+def compute_live_monthly_scorecard(
+    conn: sqlite3.Connection,
+    date_str: str,
+    benchmark: dict[str, Any] | None = None,
+    settings: dict[str, Any] | None = None,
+    habit_dates_map: dict[int, set[str]] | None = None,
+    rest_mode: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute live real-time grades (A+ to F), progress vs locked A-minimum, and remaining gaps."""
+    m = gather_calendar_month_metrics(
+        conn,
+        date_str,
+        settings=settings,
+        habit_dates_map=habit_dates_map,
+        rest_mode=rest_mode,
+    )
+    bm = benchmark or {
+        "month": date_str[:7],
+        "locked": False,
+        "study_hours_a": 45.0,
+        "gym_sessions_a": 12,
+        "habits_rate_a": 85.0,
+        "nutrition_days_a": 18,
+        "savings_rate_a": 25.0,
+        "sleep_hours_a": 7.5,
+        "mood_score_a": 7.5,
+        "calibration_note": "",
+        "locked_at": "",
+    }
+    days_in_month = m["days_in_month"]
+    days_elapsed = m["days_elapsed"]
+    days_rem = m["days_remaining"]
+    pace_days = max(1, days_rem)
+
+    # 1. Study Hours
+    st_cur = float(m["study"]["hours"])
+    st_tar = max(1.0, float(bm["study_hours_a"]))
+    st_grade = _grade_cumulative_mtd(st_cur, st_tar, days_elapsed, days_in_month)
+    st_gap = round(max(0.0, st_tar - st_cur), 1)
+    if st_gap <= 0:
+        st_gap_text = f"A-grade standard met ✓ (+{round(st_cur - st_tar, 1):g} hrs buffer)"
+    elif days_rem > 0:
+        per_day = round(st_gap / pace_days, 2)
+        per_day_s = f"{per_day:.2f}".rstrip("0").rstrip(".")
+        st_gap_text = f"{st_gap:.1f} hrs away from A (~{per_day_s} hrs/day needed)"
+    else:
+        st_gap_text = f"{st_gap:.1f} hrs away from A (final day today)"
+
+    # 2. Gym Sessions
+    gym_cur = int(m["gym"]["sessions"])
+    gym_tar = max(1, int(bm["gym_sessions_a"]))
+    gym_grade = _grade_cumulative_mtd(float(gym_cur), float(gym_tar), days_elapsed, days_in_month)
+    gym_gap = max(0, gym_tar - gym_cur)
+    if gym_gap <= 0:
+        gym_gap_text = f"A-grade standard met ✓ (+{gym_cur - gym_tar} sessions buffer)"
+    elif days_rem > 0:
+        per_wk = round(gym_gap / max(0.25, days_rem / 7.0), 1)
+        gym_gap_text = f"{gym_gap} session{'s' if gym_gap != 1 else ''} away from A (~{per_wk:g}/week needed)"
+    else:
+        gym_gap_text = f"{gym_gap} session{'s' if gym_gap != 1 else ''} away from A (final day today)"
+
+    # 3. Routines Consistency
+    hab_cur = float(m["habits"]["rate_pct"])
+    hab_tar = max(1.0, float(bm["habits_rate_a"]))
+    hab_has = m["habits"]["done_checks"] > 0
+    hab_grade = _grade_rate_ratio(hab_cur / hab_tar, hab_has, allow_a=True)
+    hab_gap = round(max(0.0, hab_tar - hab_cur), 1)
+    if hab_gap <= 0 and hab_has:
+        hab_gap_text = f"A-grade standard met ✓ (+{round(hab_cur - hab_tar, 1):g}% buffer)"
+    else:
+        tot_exp = m["habits"]["expected_checks"] + m["habits"]["remaining_expected_checks"]
+        needed_total = math.ceil((hab_tar / 100.0) * tot_exp)
+        needed_rem = max(0, needed_total - m["habits"]["done_checks"])
+        rem_exp = m["habits"]["remaining_expected_checks"]
+        if rem_exp > 0 and needed_rem <= rem_exp:
+            req_pct = round((needed_rem / rem_exp) * 100.0, 1)
+            hab_gap_text = f"{hab_gap:.1f}% away from A (need ~{req_pct:g}% over remaining {days_rem}d)"
+        elif rem_exp > 0:
+            hab_gap_text = f"{hab_gap:.1f}% away from A (hit 100% of remaining {days_rem}d to recover)"
+        else:
+            hab_gap_text = f"{hab_gap:.1f}% away from A ({needed_rem} check-ins short)"
+
+    # 4. Nutrition / Protein Goal Days
+    nut_cur = int(m["nutrition"]["protein_goal_days"])
+    nut_tar = max(1, int(bm["nutrition_days_a"]))
+    nut_grade = _grade_cumulative_mtd(float(nut_cur), float(nut_tar), days_elapsed, days_in_month)
+    nut_gap = max(0, nut_tar - nut_cur)
+    p_goal = int(round(m["nutrition"]["protein_goal"]))
+    if nut_gap <= 0:
+        nut_gap_text = f"A-grade standard met ✓ (+{nut_cur - nut_tar} days buffer)"
+    elif days_rem > 0:
+        if nut_gap <= days_rem:
+            nut_gap_text = f"{nut_gap} day{'s' if nut_gap != 1 else ''} away from A (hit {p_goal}g protein on {nut_gap}/{days_rem} remaining days)"
+        else:
+            nut_gap_text = f"{nut_gap} days away from A (hit {p_goal}g protein daily · {days_rem}d left)"
+    else:
+        nut_gap_text = f"{nut_gap} day{'s' if nut_gap != 1 else ''} away from A (final day today)"
+
+    # 5. Savings Rate
+    fin_cur = float(m["finance"]["savings_rate_pct"])
+    fin_tar = max(1.0, float(bm["savings_rate_a"]))
+    fin_inc = float(m["finance"]["month_income"])
+    fin_sav = float(m["finance"]["month_savings"])
+    fin_has = fin_inc > 0 and fin_sav > 0
+    fin_grade = _grade_rate_ratio(fin_cur / fin_tar, fin_has, allow_a=True)
+    fin_gap = round(max(0.0, fin_tar - fin_cur), 1)
+    if fin_inc <= 0:
+        fin_gap_text = f"{fin_tar:g}% away from A (log monthly income & savings transfers)"
+    elif fin_gap <= 0:
+        fin_gap_text = f"A-grade standard met ✓ (+{round(fin_cur - fin_tar, 1):g}% above A)"
+    else:
+        needed_sav = max(0.0, round((fin_tar / 100.0) * fin_inc - fin_sav, 0))
+        fin_gap_text = f"{fin_gap:.1f}% away from A (transfer ~${needed_sav:,.0f} more to savings)"
+
+    # 6. Sleep & Mood
+    wb_days = int(m["wellbeing"]["days_logged"])
+    sl_cur = float(m["wellbeing"]["avg_sleep_hours"])
+    mo_cur = float(m["wellbeing"]["avg_mood"])
+    sl_tar = max(4.0, float(bm["sleep_hours_a"]))
+    mo_tar = max(4.0, float(bm["mood_score_a"]))
+    wb_has = wb_days > 0
+    wb_ratio = (0.55 * min(1.2, sl_cur / sl_tar) + 0.45 * min(1.2, mo_cur / mo_tar)) if wb_has else 0.0
+    wb_both_met = wb_has and sl_cur >= sl_tar and mo_cur >= mo_tar
+    wb_grade = _grade_rate_ratio(wb_ratio, wb_has, allow_a=wb_both_met)
+    sl_gap = round(max(0.0, sl_tar - sl_cur), 1)
+    mo_gap = round(max(0.0, mo_tar - mo_cur), 1)
+    if not wb_has:
+        wb_gap_text = f"Log Sleep & Mood check-in (A min: {sl_tar:g}h sleep · {mo_tar:g}/10 mood)"
+    elif sl_gap <= 0 and mo_gap <= 0:
+        wb_gap_text = f"A-grade standard met ✓ ({sl_cur:g}h sleep · {mo_cur:g}/10 mood)"
+    else:
+        gap_parts = []
+        if sl_gap > 0:
+            gap_parts.append(f"{sl_gap:.1f}h avg sleep")
+        if mo_gap > 0:
+            gap_parts.append(f"{mo_gap:.1f} mood")
+        wb_gap_text = " & ".join(gap_parts) + " away from A"
+        if sl_gap > 0 and days_rem > 0:
+            needed_nightly = min(9.5, round(sl_tar + (sl_gap * days_elapsed / pace_days), 1))
+            wb_gap_text += f" (aim ~{needed_nightly:g}h/night)"
+
+    categories = [
+        {
+            "key": "study",
+            "title": "Study Hours",
+            "grade": st_grade,
+            "current": st_cur,
+            "target_a": st_tar,
+            "unit": "hrs",
+            "progress_text": f"{st_cur:.1f} / {st_tar:.1f} hrs",
+            "target_label": f"A ≥ {st_tar:.1f} hrs",
+            "pct": min(100, round((st_cur / st_tar) * 100)) if st_tar > 0 else 0,
+            "gap_text": st_gap_text,
+            "sub_meta": f"{m['study']['sessions']} sessions · avg focus {m['study']['avg_focus']}/10",
+        },
+        {
+            "key": "gym",
+            "title": "Gym Sessions",
+            "grade": gym_grade,
+            "current": gym_cur,
+            "target_a": gym_tar,
+            "unit": "sessions",
+            "progress_text": f"{gym_cur} / {gym_tar} sessions",
+            "target_label": f"A ≥ {gym_tar} sessions",
+            "pct": min(100, round((gym_cur / gym_tar) * 100)) if gym_tar > 0 else 0,
+            "gap_text": gym_gap_text,
+            "sub_meta": f"{round(m['gym']['volume_kg']):,} kg total volume this month",
+        },
+        {
+            "key": "habits",
+            "title": "Routines Consistency",
+            "grade": hab_grade,
+            "current": hab_cur,
+            "target_a": hab_tar,
+            "unit": "%",
+            "progress_text": f"{hab_cur:.1f}% / {hab_tar:.1f}%",
+            "target_label": f"A ≥ {hab_tar:.1f}%",
+            "pct": min(100, round((hab_cur / hab_tar) * 100)) if hab_tar > 0 else 0,
+            "gap_text": hab_gap_text,
+            "sub_meta": f"{m['habits']['done_checks']}/{m['habits']['expected_checks']} scheduled check-ins",
+        },
+        {
+            "key": "nutrition",
+            "title": "Protein Goal Days",
+            "grade": nut_grade,
+            "current": nut_cur,
+            "target_a": nut_tar,
+            "unit": "days",
+            "progress_text": f"{nut_cur} / {nut_tar} days",
+            "target_label": f"A ≥ {nut_tar} days (≥{p_goal}g/d)",
+            "pct": min(100, round((nut_cur / nut_tar) * 100)) if nut_tar > 0 else 0,
+            "gap_text": nut_gap_text,
+            "sub_meta": f"Avg {m['nutrition']['avg_protein_g']}g P · {m['nutrition']['avg_calories']} kcal ({m['nutrition']['days_logged']}d logged)",
+        },
+        {
+            "key": "finance",
+            "title": "Savings Rate",
+            "grade": fin_grade,
+            "current": fin_cur,
+            "target_a": fin_tar,
+            "unit": "%",
+            "progress_text": f"{fin_cur:.1f}% / {fin_tar:.1f}%",
+            "target_label": f"A ≥ {fin_tar:.1f}%",
+            "pct": min(100, round((fin_cur / fin_tar) * 100)) if fin_tar > 0 else 0,
+            "gap_text": fin_gap_text,
+            "sub_meta": f"Saved ${fin_sav:,.0f} of ${fin_inc:,.0f} income this month",
+        },
+        {
+            "key": "wellbeing",
+            "title": "Sleep & Mood",
+            "grade": wb_grade,
+            "current": sl_cur,
+            "target_a": sl_tar,
+            "unit": "h / pts",
+            "progress_text": f"{sl_cur:.1f}h · {mo_cur:.1f}/10 vs {sl_tar:.1f}h · {mo_tar:.1f}/10",
+            "target_label": f"A ≥ {sl_tar:.1f}h & {mo_tar:.1f}/10",
+            "pct": min(100, round(wb_ratio * 100)) if wb_has else 0,
+            "gap_text": wb_gap_text,
+            "sub_meta": f"{wb_days} check-in days · avg energy {m['wellbeing']['avg_energy']}/10",
+        },
+    ]
+
+    overall_grade = _scorecard_avg_to_grade(
+        sum(_SCORECARD_GRADE_SCORES[c["grade"]] for c in categories) / len(categories)
+    )
+
+    return {
+        "month": m["month"],
+        "anchor_date": date_str,
+        "days_elapsed": days_elapsed,
+        "days_in_month": days_in_month,
+        "days_remaining": days_rem,
+        "locked": bool(bm.get("locked")),
+        "calibrated": bool(benchmark is not None),
+        "overall_grade": overall_grade,
+        "categories": categories,
+        "metrics": m,
+    }
+
 
 
 

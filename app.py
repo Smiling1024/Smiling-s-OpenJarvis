@@ -25,6 +25,7 @@ from coach import (
     MS_GRAPH_SCOPES,
     advise_on_companion_capture,
     analyze_reading_page,
+    calibrate_and_lock_monthly_benchmarks,
     call_openjarvis_coach,
     check_watched_site,
     exchange_ms_graph_oauth_code,
@@ -44,6 +45,7 @@ from coach import (
     send_web_push_to_all,
 )
 from db import (
+    compute_live_monthly_scorecard,
     ensure_vapid_keys,
     get_active_email_alerts,
     get_chat_history,
@@ -52,6 +54,7 @@ from db import (
     get_finance_snapshot,
     get_habit_detail,
     get_latest_companion_capture,
+    get_locked_monthly_benchmark,
     get_practice_progression,
     get_progress,
     get_schedule_range,
@@ -338,7 +341,7 @@ class CheckinUpdate(BaseModel):
 class GoalCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     category: Literal["fitness", "wellness", "learning", "career", "personal"] = "personal"
-    timeframe: Literal["weekly", "monthly", "quarterly"] = "monthly"
+    timeframe: Literal["weekly", "monthly", "quarterly", "annual"] = "monthly"
     due_date: str = Field(default="", max_length=10)
     notes: str = Field(default="", max_length=500)
     steps: list[str] = Field(default_factory=list, max_length=20)
@@ -876,11 +879,34 @@ async def habit_level_up_suggest(habit_id: int, end_date: str | None = Query(def
     return {"ok": True, **suggestion}
 
 
+_CALIBRATION_LOCK = asyncio.Lock()
+
+
+@app.get("/api/monthly-scorecard")
+def monthly_scorecard_live(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    with get_conn() as conn:
+        bm = get_locked_monthly_benchmark(conn, ds[:7])
+        sc = compute_live_monthly_scorecard(conn, ds, benchmark=bm)
+    return {"ok": True, "monthly_benchmark": bm, "monthly_scorecard": sc}
+
+
+@app.post("/api/monthly-benchmarks/calibrate")
+async def monthly_benchmarks_calibrate(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    async with _CALIBRATION_LOCK:
+        bm = await asyncio.to_thread(calibrate_and_lock_monthly_benchmarks, ds)
+    with get_conn() as conn:
+        sc = compute_live_monthly_scorecard(conn, ds, benchmark=bm)
+    return {"ok": True, "monthly_benchmark": bm, "monthly_scorecard": sc}
+
+
 @app.post("/api/monthly-review")
 async def monthly_review_generate(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
     ds = validate_date(date_param)
     try:
-        review = await asyncio.to_thread(generate_monthly_review, ds)
+        async with _CALIBRATION_LOCK:
+            review = await asyncio.to_thread(generate_monthly_review, ds)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return {"ok": True, "monthly_review": review, "today": get_today_snapshot(ds)}

@@ -1359,57 +1359,197 @@ def _score_to_grade(avg_score: float) -> str:
     return best
 
 
-def generate_monthly_review(date_str: str) -> dict[str, Any]:
-    """Analyze all domains over 30 days and produce a graded Traditional Chinese Monthly Executive Review."""
-    from db import gather_monthly_review_metrics
+def _compute_fallback_benchmarks(cal_ctx: dict[str, Any]) -> dict[str, Any]:
+    prev = cal_ctx.get("previous_month") or {}
+    p30 = cal_ctx.get("prior_30d_summary") or {}
+    b14 = cal_ctx.get("recent_14d_baseline") or {}
+    goals = cal_ctx.get("active_goals") or []
+    htiers = cal_ctx.get("habit_tiers") or []
+
+    prev_study = float((prev.get("study") or {}).get("hours") or 0.0) or float(p30.get("study_hours") or 0.0)
+    prev_gym = int((prev.get("gym") or {}).get("sessions") or 0) or int(p30.get("gym_sessions") or 0)
+    prev_hab = float((prev.get("habits") or {}).get("rate_pct") or 0.0) or float(p30.get("habits_rate_pct") or 0.0)
+    prev_nut_days = int((prev.get("nutrition") or {}).get("protein_goal_days") or 0) or int(p30.get("nutrition_days_logged") or 0)
+    prev_sav = float((prev.get("finance") or {}).get("savings_rate_pct") or 0.0)
+    base_sleep = float(b14.get("avg_sleep_hours") or p30.get("avg_sleep_hours") or 7.2)
+    base_energy = float(b14.get("avg_energy") or p30.get("avg_energy") or 7.0)
+    base_mood = float(b14.get("avg_mood") or 7.0)
+
+    has_study_goal = any(
+        g.get("timeframe") in ("annual", "quarterly") and g.get("category") in ("learning", "career")
+        for g in goals
+    )
+    has_fitness_goal = any(g.get("category") == "fitness" for g in goals)
+    avg_tier = (sum(float(h.get("tier") or 1) for h in htiers) / len(htiers)) if htiers else 1.0
+    low_recovery = (b14.get("days_logged", 0) >= 3) and (base_sleep < 6.4 or base_energy < 5.5)
+
+    study_a = round(
+        max(30.0, min(95.0, (prev_study * 1.12 if prev_study >= 12 else (55.0 if has_study_goal else 45.0)) * (0.9 if low_recovery else 1.0))),
+        1,
+    )
+    gym_a = int(
+        max(8, min(22, round((prev_gym + 2 if prev_gym >= 4 else (16 if has_fitness_goal else 12)) * (0.9 if low_recovery else 1.0))))
+    )
+    hab_a = round(max(75.0, min(94.0, (prev_hab + 5.0 if prev_hab >= 45 else 82.0 + min(6.0, (avg_tier - 1.0) * 3.0)))), 1)
+    nut_a = int(max(12, min(26, round(prev_nut_days + 3 if prev_nut_days >= 6 else 18))))
+    sav_a = round(max(15.0, min(45.0, (prev_sav + 3.0 if prev_sav >= 10 else 25.0))), 1)
+    sleep_a = round(max(7.0, min(8.2, (7.5 if base_sleep < 7.2 else min(8.0, base_sleep + 0.2)))), 1)
+    mood_a = round(max(7.0, min(8.5, (7.5 if base_mood < 7.2 else min(8.2, base_mood + 0.2)))), 1)
+
+    note = (
+        f"Jarvis 已依據上月實績（學習 {prev_study:g} 小時、重訓 {prev_gym} 次、習慣 {prev_hab:g}%）、"
+        f"{len(goals)} 項進行中目標與近 14 天睡眠能量基線（平均 {base_sleep:g}h / 能量 {base_energy:g}/10），"
+        f"自動校準並鎖定本月 A 級最低門檻。所有標準於本月內不可手動調降，確保持續進步。"
+    )
+    return {
+        "study_hours_a": study_a,
+        "gym_sessions_a": gym_a,
+        "habits_rate_a": hab_a,
+        "nutrition_days_a": nut_a,
+        "savings_rate_a": sav_a,
+        "sleep_hours_a": sleep_a,
+        "mood_score_a": mood_a,
+        "calibration_note": note,
+    }
+
+
+def calibrate_and_lock_monthly_benchmarks(date_str: str) -> dict[str, Any]:
+    """Autonomously compute & permanently lock the current month's A-grade standards via OpenJarvis."""
+    from db import (
+        gather_calibration_context,
+        get_locked_monthly_benchmark,
+        save_locked_monthly_benchmark,
+    )
+
+    month_key = date_str[:7]
+    with get_conn() as conn:
+        existing = get_locked_monthly_benchmark(conn, month_key)
+        if existing is not None:
+            return existing
+        cal_ctx = gather_calibration_context(conn, date_str)
+
+    fb = _compute_fallback_benchmarks(cal_ctx)
+
+    prompt = f"""You are Jarvis Autonomous Performance Judge & Monthly Benchmark Setter.
+{_hkt_now_banner()}
+At the start of month {month_key}, analyze the user's real historical logs, active Annual/Quarterly goals, habit difficulty tiers, and recent sleep/energy baseline below.
+Objectively compute and LOCK the minimum monthly threshold required to earn an 'A' grade in each of the 6 categories.
+Be strict yet realistic: push progressive overload above last month where safe, factor in Annual/Quarterly goals and habit tiers, and protect recovery if recent sleep/energy baseline is fatigued.
+
+Calibration Context (JSON):
+{json.dumps(cal_ctx, ensure_ascii=False)}
+
+Output ONLY strict JSON matching these exact keys:
+{{
+  "study_hours_a": 50.0,
+  "gym_sessions_a": 14,
+  "habits_rate_a": 85.0,
+  "nutrition_days_a": 20,
+  "savings_rate_a": 25.0,
+  "sleep_hours_a": 7.5,
+  "mood_score_a": 7.5,
+  "calibration_note": "2-3 concise sentences in Traditional Chinese (繁體中文) explaining why Jarvis set and locked these exact A-grade thresholds based on previous month actuals, Annual/Quarterly goals, habit tiers, and sleep/energy baseline."
+}}
+
+Allowed numeric ranges:
+- study_hours_a: 20.0 to 150.0 (total monthly study hours)
+- gym_sessions_a: 6 to 26 (gym workout days in the month)
+- habits_rate_a: 70.0 to 96.0 (routines completion % for the month)
+- nutrition_days_a: 10 to 28 (days hitting daily protein goal)
+- savings_rate_a: 10.0 to 60.0 (% of monthly income transferred to savings)
+- sleep_hours_a: 6.8 to 8.5 (average nightly sleep hours)
+- mood_score_a: 6.5 to 9.0 (average daily mood 1-10)
+Output strict JSON only."""
+
+    chosen = dict(fb)
+    try:
+        stdout = _run_jarvis(prompt, timeout=15)
+        parsed = _extract_json(stdout)
+        chosen["study_hours_a"] = _clamp_float(parsed.get("study_hours_a"), fb["study_hours_a"], 20.0, 150.0)
+        chosen["gym_sessions_a"] = _clamp_int(parsed.get("gym_sessions_a"), fb["gym_sessions_a"], 6, 26)
+        chosen["habits_rate_a"] = _clamp_float(parsed.get("habits_rate_a"), fb["habits_rate_a"], 70.0, 96.0)
+        chosen["nutrition_days_a"] = _clamp_int(parsed.get("nutrition_days_a"), fb["nutrition_days_a"], 10, 28)
+        chosen["savings_rate_a"] = _clamp_float(parsed.get("savings_rate_a"), fb["savings_rate_a"], 10.0, 60.0)
+        chosen["sleep_hours_a"] = _clamp_float(parsed.get("sleep_hours_a"), fb["sleep_hours_a"], 6.8, 8.5)
+        chosen["mood_score_a"] = _clamp_float(parsed.get("mood_score_a"), fb["mood_score_a"], 6.5, 9.0)
+        note = str(parsed.get("calibration_note") or "").strip()
+        if note:
+            chosen["calibration_note"] = note[:700]
+    except Exception as exc:
+        logger.warning("Monthly benchmark AI calibration fallback (%s): %s", month_key, exc)
+
+    chosen["basis"] = {
+        "prev_month": cal_ctx["previous_month"]["month"],
+        "prev_study_hours": cal_ctx["previous_month"]["study"]["hours"],
+        "prev_gym_sessions": cal_ctx["previous_month"]["gym"]["sessions"],
+        "prev_habits_rate": cal_ctx["previous_month"]["habits"]["rate_pct"],
+        "recent_sleep": cal_ctx["recent_14d_baseline"]["avg_sleep_hours"],
+        "recent_energy": cal_ctx["recent_14d_baseline"]["avg_energy"],
+        "goals_count": len(cal_ctx["active_goals"]),
+    }
 
     with get_conn() as conn:
-        metrics = gather_monthly_review_metrics(conn, date_str)
+        return save_locked_monthly_benchmark(conn, month_key, chosen)
 
-    fallback_sections = _fallback_section_grades(metrics)
-    fallback_overall = _score_to_grade(
-        sum(GRADE_SCORES[g] for g in fallback_sections.values()) / len(fallback_sections)
-    )
+
+def generate_monthly_review(date_str: str) -> dict[str, Any]:
+    """Analyze all domains against Jarvis-locked monthly A-grade benchmarks and synthesize Traditional Chinese Executive Review."""
+    from db import compute_live_monthly_scorecard, gather_monthly_review_metrics
+
+    benchmark = calibrate_and_lock_monthly_benchmarks(date_str)
+    with get_conn() as conn:
+        metrics = gather_monthly_review_metrics(conn, date_str)
+        scorecard = compute_live_monthly_scorecard(conn, date_str, benchmark=benchmark)
+
+    cat_map = {c["key"]: c for c in scorecard["categories"]}
+    objective_sections = {
+        "gym": cat_map["gym"]["grade"],
+        "nutrition": cat_map["nutrition"]["grade"],
+        "habits": cat_map["habits"]["grade"],
+        "study_practice": cat_map["study"]["grade"],
+        "wellbeing": cat_map["wellbeing"]["grade"],
+        "finance": cat_map["finance"]["grade"],
+    }
+    objective_overall = scorecard["overall_grade"]
 
     prompt = f"""You are Jarvis Personal Life OS Executive Reviewer & Automatic Improvement Engine.
 {_hkt_now_banner()}
-Analyze the user's complete 30-day metrics across Gym PPL progression, Nutrition & Macros, Routines Consistency, Study & Skill Practice, and Mood & Sleep trends.
-Assign an academic letter grade (strictly one of: A+, A, A-, B+, B, B-, C+, C, C-, D, F) for the OVERALL month AND individually for each of the 5 sections:
-- gym (Gym Progression)
-- nutrition (Nutrition & Macros)
-- habits (Routines Consistency)
-- study_practice (Study & Skill Practice)
-- wellbeing (Mood & Sleep)
+The user's monthly A-grade standards are LOCKED autonomously by Jarvis. Evaluate their real month-to-date progress vs those locked standards and write concise, motivating, data-backed Traditional Chinese (繁體中文) executive feedback and concrete next-month recommendations.
 
-Write concise, motivating, data-backed feedback in Traditional Chinese (繁體中文) for every section and concrete recommendations for next month.
-
-30-Day Aggregated Metrics (JSON):
-{json.dumps(metrics, ensure_ascii=False)}
+Locked A-Grade Benchmarks & Live Objective Scorecard (JSON):
+{json.dumps({
+    "month": scorecard["month"],
+    "overall_grade": objective_overall,
+    "calibration_note": benchmark.get("calibration_note"),
+    "scorecard": [
+        {
+            "category": c["title"],
+            "grade": c["grade"],
+            "progress": c["progress_text"],
+            "gap_to_a": c["gap_text"],
+        }
+        for c in scorecard["categories"]
+    ],
+    "30d_context": metrics,
+}, ensure_ascii=False)}
 
 Return ONLY valid JSON matching:
 {{
-  "overall_grade": "A-|B+|...",
-  "section_grades": {{
-    "gym": "A+",
-    "nutrition": "B+",
-    "habits": "A",
-    "study_practice": "B",
-    "wellbeing": "B+"
-  }},
-  "headline": "Concise Traditional Chinese headline summarizing the month",
-  "executive_summary": "3-4 sentences synthesizing overall momentum, strongest wins, and main bottleneck across all domains.",
+  "headline": "Concise Traditional Chinese headline summarizing the month against the locked standards",
+  "executive_summary": "3-4 sentences in Traditional Chinese synthesizing overall momentum, categories hitting A, and the exact bottlenecks closing the remaining gap to A.",
   "domain_highlights": {{
-    "gym": "1-2 sentences in Traditional Chinese on PPL lifts & training volume",
-    "nutrition": "1-2 sentences in Traditional Chinese on Calories & Protein consistency",
-    "habits": "1-2 sentences in Traditional Chinese on Routine consistency & tier upgrades",
-    "study_practice": "1-2 sentences in Traditional Chinese on Study hours, focus, and Skill Practice curves",
-    "wellbeing": "1-2 sentences in Traditional Chinese on Mood, Energy & Sleep trend"
+    "gym": "1-2 sentences in Traditional Chinese on Gym sessions vs A-target & PPL volume",
+    "nutrition": "1-2 sentences in Traditional Chinese on Protein goal days vs A-target",
+    "habits": "1-2 sentences in Traditional Chinese on Routines consistency vs A-target",
+    "study_practice": "1-2 sentences in Traditional Chinese on Study hours vs A-target & skill practice",
+    "wellbeing": "1-2 sentences in Traditional Chinese on Sleep & Mood vs A-target",
+    "finance": "1-2 sentences in Traditional Chinese on Savings rate vs A-target"
   }},
   "recommendations": [
-    {{"category": "Workout", "title": "Specific lift weight/rep increase", "detail": "Concrete actionable step for next month"}},
-    {{"category": "Habit", "title": "Habit difficulty tier upgrade or adjustment", "detail": "Concrete actionable step"}},
-    {{"category": "Study & Practice", "title": "Focus or practice optimization", "detail": "Concrete actionable step"}},
-    {{"category": "Schedule & Recovery", "title": "Sleep/macro/time-block adjustment", "detail": "Concrete actionable step"}}
+    {{"category": "Study & Focus", "title": "Close study hours gap", "detail": "Concrete daily hour block to meet locked A minimum"}},
+    {{"category": "Workout", "title": "Gym & PPL progressive overload", "detail": "Concrete session frequency & lift progression step"}},
+    {{"category": "Habit & Nutrition", "title": "Protect streak & protein goal days", "detail": "Concrete actionable step"}},
+    {{"category": "Finance & Recovery", "title": "Savings transfer & sleep floor", "detail": "Concrete actionable step"}}
   ]
 }}
 
@@ -1417,51 +1557,37 @@ Output strict JSON only."""
 
     stdout = _run_jarvis(prompt)
     parsed = _extract_json(stdout)
-    month_key = metrics["month"]
+    month_key = scorecard["month"]
 
-    sg_raw = parsed.get("section_grades") if isinstance(parsed.get("section_grades"), dict) else {}
-    section_grades = {
-        key: _normalize_grade(sg_raw.get(key), fallback_sections[key])
-        for key in ("gym", "nutrition", "habits", "study_practice", "wellbeing")
-    }
-    overall_grade = _normalize_grade(parsed.get("overall_grade"), fallback_overall)
-
-    headline = str(parsed.get("headline") or "").strip() or f"{month_key} 月度表現總覽與進化藍圖"
+    headline = str(parsed.get("headline") or "").strip() or f"{month_key} 客觀標準月度評估（總評 {objective_overall}）"
     exec_summary = str(parsed.get("executive_summary") or "").strip() or (
-        f"本月共完成 {metrics['gym']['sessions']} 次重量訓練（總量 {metrics['gym']['volume_kg']:g} kg）、"
-        f"{metrics['study']['total_hours']} 小時學習與 {metrics['practice']['sessions']} 次技能練習，"
-        f"習慣平均完成率 {metrics['habits']['avg_rate_pct']}%、平均睡眠 {metrics['wellbeing']['avg_sleep_hours']} 小時。"
+        f"本月目前總評為 {objective_overall}。{cat_map['study']['title']} {cat_map['study']['progress_text']}、"
+        f"{cat_map['gym']['title']} {cat_map['gym']['progress_text']}、"
+        f"習慣達成率 {cat_map['habits']['progress_text']}、儲蓄率 {cat_map['finance']['progress_text']}。"
     )
     dh = parsed.get("domain_highlights") if isinstance(parsed.get("domain_highlights"), dict) else {}
-    study_practice_fb = str(
-        dh.get("study_practice")
-        or (f"{dh.get('study', '')} {dh.get('practice', '')}".strip())
-        or (
-            f"學習總時數 {metrics['study']['total_hours']} 小時（專注 {metrics['study']['avg_focus']}/10），"
-            f"技能練習 {metrics['practice']['sessions']} 次共 {metrics['practice']['total_min']} 分鐘。"
-        )
-    )
     highlights = {
-        "gym": str(dh.get("gym") or f"近 30 天重訓 {metrics['gym']['sessions']} 次，累積訓練量 {metrics['gym']['volume_kg']:g} kg。"),
-        "nutrition": str(dh.get("nutrition") or f"平均每日 {metrics['nutrition']['avg_calories']} kcal / 蛋白質 {metrics['nutrition']['avg_protein_g']} g。"),
-        "habits": str(dh.get("habits") or f"每日習慣平均達成率 {metrics['habits']['avg_rate_pct']}%。"),
-        "study_practice": study_practice_fb,
-        "wellbeing": str(dh.get("wellbeing") or f"平均心情 {metrics['wellbeing']['avg_mood']}/10、睡眠 {metrics['wellbeing']['avg_sleep_hours']} 小時。"),
+        "gym": str(dh.get("gym") or f"{cat_map['gym']['progress_text']}（{cat_map['gym']['gap_text']}）。"),
+        "nutrition": str(dh.get("nutrition") or f"{cat_map['nutrition']['progress_text']}（{cat_map['nutrition']['gap_text']}）。"),
+        "habits": str(dh.get("habits") or f"{cat_map['habits']['progress_text']}（{cat_map['habits']['gap_text']}）。"),
+        "study_practice": str(dh.get("study_practice") or f"{cat_map['study']['progress_text']}（{cat_map['study']['gap_text']}）。"),
+        "wellbeing": str(dh.get("wellbeing") or f"{cat_map['wellbeing']['progress_text']}（{cat_map['wellbeing']['gap_text']}）。"),
+        "finance": str(dh.get("finance") or f"{cat_map['finance']['progress_text']}（{cat_map['finance']['gap_text']}）。"),
     }
     recs_raw = parsed.get("recommendations") if isinstance(parsed.get("recommendations"), list) else []
     recs = []
     for r in recs_raw[:5]:
         if isinstance(r, dict) and r.get("title"):
             recs.append({
-                "category": str(r.get("category") or "Next Month"),
+                "category": str(r.get("category") or "Action"),
                 "title": str(r.get("title") or "").strip(),
                 "detail": str(r.get("detail") or "").strip(),
             })
     if not recs:
         recs = [
-            {"category": "Workout", "title": "維持主項漸進超負荷", "detail": "當主項達成目標次數上限時，下次訓練微幅增加 2.5 kg。"},
-            {"category": "Habit", "title": "升級穩定習慣難度", "detail": "將連續 7 天以上的習慣調升一個 Tier，並為高壓日保留 Bare-Minimum。"},
-            {"category": "Nutrition", "title": "穩定蛋白質達標", "detail": f"對準每日 {metrics['nutrition']['protein_goal']} g 蛋白質目標以支撐訓練恢復。"},
+            {"category": "Study", "title": "鎖定每日專注時段達成 A 級標準", "detail": cat_map["study"]["gap_text"]},
+            {"category": "Workout", "title": "維持穩定訓練頻率與漸進超負荷", "detail": cat_map["gym"]["gap_text"]},
+            {"category": "Nutrition", "title": "累積蛋白質達標天數", "detail": cat_map["nutrition"]["gap_text"]},
         ]
 
     with get_conn() as conn:
@@ -1486,8 +1612,8 @@ Output strict JSON only."""
                 month_key,
                 headline,
                 exec_summary,
-                overall_grade,
-                json.dumps(section_grades, ensure_ascii=False),
+                objective_overall,
+                json.dumps(objective_sections, ensure_ascii=False),
                 json.dumps(highlights, ensure_ascii=False),
                 json.dumps(recs, ensure_ascii=False),
                 json.dumps(metrics, ensure_ascii=False),
@@ -1498,11 +1624,13 @@ Output strict JSON only."""
         "month": month_key,
         "headline": headline,
         "executive_summary": exec_summary,
-        "overall_grade": overall_grade,
-        "section_grades": section_grades,
+        "overall_grade": objective_overall,
+        "section_grades": objective_sections,
         "domain_highlights": highlights,
         "recommendations": recs,
         "metrics": metrics,
+        "benchmark": benchmark,
+        "scorecard": scorecard,
     }
 
 
