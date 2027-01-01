@@ -70,12 +70,15 @@ def get_openjarvis_status() -> dict[str, Any]:
 def _hkt_now_banner() -> str:
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
+    from db import get_logical_today_hkt
 
     now = datetime.now(ZoneInfo("Asia/Hong_Kong"))
-    tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d (%A)")
+    logical_today = get_logical_today_hkt(now)
+    tomorrow = (datetime.fromisoformat(logical_today) + timedelta(days=1)).strftime("%Y-%m-%d (%A)")
     return (
         f"Current real-world time in Asia/Hong_Kong (HKT): "
-        f"{now.strftime('%Y-%m-%d %H:%M (%A)')}. Tomorrow is {tomorrow}."
+        f"{now.strftime('%Y-%m-%d %H:%M HKT (%A)')}. "
+        f"Active logical day (02:00 AM HKT rollover): {logical_today}. Tomorrow is {tomorrow}."
     )
 
 
@@ -1011,6 +1014,7 @@ def generate_health_insight(date_str: str) -> dict[str, Any]:
     }
 
     prompt = f"""You are Jarvis Sports & Nutrition Coach. Analyze the user's 7-day health data and today's intake/training.
+{_hkt_now_banner()}
 Give concrete, actionable adjustments (in Traditional Chinese with clear numbers).
 
 Data (JSON):
@@ -1135,6 +1139,7 @@ def analyze_reading_page(date_str: str, url: str = "", text: str = "", question:
     goals_titles = [g["title"] for g in snapshot["goals"][:5]]
 
     prompt = f"""You are Jarvis Reading & Decision Copilot.
+{_hkt_now_banner()}
 Analyze the following content and answer the user's question in Traditional Chinese (繁體中文), tailored to their active personal goals: {json.dumps(goals_titles, ensure_ascii=False)}.
 
 Source title: {source_title}
@@ -2005,10 +2010,9 @@ def process_email_record(
     today_str: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single email, persist if urgent, and trigger native Web Push to all subscribed devices."""
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
+    from db import get_logical_today_hkt
 
-    ds = today_str or datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
+    ds = today_str or get_logical_today_hkt()
     ev = evaluate_email_with_openjarvis(subject, sender, received_at, body_preview, ds)
 
     with get_conn() as conn:
@@ -2064,11 +2068,11 @@ def run_email_sentinel_cycle() -> dict[str, Any]:
     """Poll MS Graph for unseen messages, filter with OpenJarvis, save alerts & send Web Push."""
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from db import get_sentinel_config_raw
+    from db import get_logical_today_hkt, get_sentinel_config_raw
 
     now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong"))
     now_str = now_hkt.strftime("%Y-%m-%d %H:%M HKT")
-    today_str = now_hkt.date().isoformat()
+    today_str = get_logical_today_hkt(now_hkt)
 
     with get_conn() as conn:
         raw_cfg = get_sentinel_config_raw(conn)
@@ -2441,10 +2445,11 @@ def check_watched_site(site_id: int) -> dict[str, Any]:
     import hashlib
     from datetime import datetime
     from zoneinfo import ZoneInfo
+    from db import get_logical_today_hkt
 
     now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong"))
     now_str = now_hkt.strftime("%Y-%m-%d %H:%M HKT")
-    today_str = now_hkt.date().isoformat()
+    today_str = get_logical_today_hkt(now_hkt)
 
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM watched_sites WHERE id = ?", (site_id,)).fetchone()

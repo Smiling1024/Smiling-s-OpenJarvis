@@ -48,6 +48,7 @@ from coach import (
 from db import (
     bump_sync_version,
     compute_live_monthly_scorecard,
+    consume_webauthn_challenge,
     delete_webauthn_credential,
     ensure_vapid_keys,
     get_active_email_alerts,
@@ -58,6 +59,7 @@ from db import (
     get_habit_detail,
     get_latest_companion_capture,
     get_locked_monthly_benchmark,
+    get_logical_today_hkt,
     get_practice_progression,
     get_progress,
     get_schedule_range,
@@ -72,6 +74,7 @@ from db import (
     list_webauthn_credentials,
     save_chat_message,
     save_companion_capture,
+    save_webauthn_challenge,
     save_webauthn_credential,
     search_lapse_lessons,
     update_webauthn_sign_count,
@@ -211,9 +214,7 @@ def _verify_session_token(token: str | None) -> bool:
 
 def validate_date(date_str: str | None) -> str:
     if not date_str:
-        from zoneinfo import ZoneInfo
-        from datetime import datetime
-        return datetime.now(ZoneInfo("Asia/Hong_Kong")).date().isoformat()
+        return get_logical_today_hkt()
     if not DATE_RE.match(date_str):
         raise HTTPException(status_code=400, detail="Invalid date format; expected YYYY-MM-DD")
     try:
@@ -581,33 +582,30 @@ def _b64u_decode(val: str) -> bytes:
 
 def _get_webauthn_rp_id(request: Request) -> str:
     raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "localhost").split(",")[0].strip()
+    if "://" in raw_host:
+        raw_host = raw_host.split("://", 1)[1]
+    raw_host = raw_host.split("/", 1)[0]
     return raw_host.split(":")[0].strip().lower() or "localhost"
 
 
-def _make_webauthn_challenge(kind: str, rp_id: str) -> tuple[str, str]:
+def _make_webauthn_challenge(conn: Any, kind: str, rp_id: str) -> tuple[str, str]:
     challenge_b64 = _b64u_encode(secrets.token_bytes(32))
-    exp = int(time.time()) + 180
-    payload = f"{kind}.{exp}.{rp_id}.{challenge_b64}"
-    sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return challenge_b64, f"{payload}.{sig}"
+    challenge_token = secrets.token_urlsafe(32)
+    expires_at = int(time.time()) + 300
+    save_webauthn_challenge(conn, challenge_token, kind, rp_id, challenge_b64, expires_at)
+    return challenge_b64, challenge_token
 
 
-def _verify_webauthn_challenge(token: str, expected_kind: str) -> tuple[str, str]:
-    parts = (token or "").split(".")
-    if len(parts) != 5:
+def _verify_webauthn_challenge(conn: Any, token: str, expected_kind: str) -> tuple[str, str]:
+    rec = consume_webauthn_challenge(conn, token, expected_kind)
+    if rec is None:
         raise HTTPException(status_code=400, detail="Invalid biometric challenge token")
-    kind, exp_s, rp_id, challenge_b64, sig = parts
-    if kind != expected_kind:
+    err = rec.get("_error")
+    if err == "mismatch":
         raise HTTPException(status_code=400, detail="Challenge type mismatch")
-    try:
-        if int(exp_s) < int(time.time()):
-            raise HTTPException(status_code=401, detail="Biometric challenge expired; tap again")
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Malformed challenge expiry") from exc
-    expected = hmac.new(SESSION_SECRET, f"{kind}.{exp_s}.{rp_id}.{challenge_b64}".encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        raise HTTPException(status_code=401, detail="Invalid biometric challenge signature")
-    return rp_id, challenge_b64
+    if err == "expired":
+        raise HTTPException(status_code=401, detail="Biometric challenge expired; tap again")
+    return str(rec["rp_id"]), str(rec["challenge_b64"])
 
 
 def _cbor_decode(data: bytes, offset: int = 0) -> tuple[Any, int]:
@@ -754,9 +752,9 @@ def webauthn_remove_credential(cred_id: int) -> dict[str, Any]:
 @app.post("/api/auth/webauthn/register/options")
 def webauthn_register_options(request: Request) -> dict[str, Any]:
     rp_id = _get_webauthn_rp_id(request)
-    challenge_b64, challenge_token = _make_webauthn_challenge("reg", rp_id)
     with get_conn() as conn:
         existing = list_webauthn_credentials(conn)
+        challenge_b64, challenge_token = _make_webauthn_challenge(conn, "reg", rp_id)
     return {
         "challenge_token": challenge_token,
         "publicKey": {
@@ -776,7 +774,7 @@ def webauthn_register_options(request: Request) -> dict[str, Any]:
             "authenticatorSelection": {
                 "authenticatorAttachment": "platform",
                 "residentKey": "preferred",
-                "userVerification": "required",
+                "userVerification": "preferred",
             },
             "excludeCredentials": [
                 {"type": "public-key", "id": c["credential_id"]} for c in existing
@@ -789,7 +787,8 @@ def webauthn_register_options(request: Request) -> dict[str, Any]:
 def webauthn_register_verify(payload: WebAuthnRegVerifyRequest) -> dict[str, Any]:
     from cryptography.hazmat.primitives import serialization
 
-    rp_id, expected_chal = _verify_webauthn_challenge(payload.challenge_token, "reg")
+    with get_conn() as conn:
+        rp_id, expected_chal = _verify_webauthn_challenge(conn, payload.challenge_token, "reg")
     _verify_client_data(payload.client_data_json, "webauthn.create", expected_chal, rp_id)
 
     pem_str = ""
@@ -843,16 +842,16 @@ def webauthn_login_options(request: Request) -> dict[str, Any]:
     rp_id = _get_webauthn_rp_id(request)
     with get_conn() as conn:
         creds = list_webauthn_credentials(conn)
-    if not creds:
-        raise HTTPException(status_code=404, detail="No Face ID / Passkey registered on this server yet")
-    challenge_b64, challenge_token = _make_webauthn_challenge("auth", rp_id)
+        if not creds:
+            raise HTTPException(status_code=404, detail="No Face ID / Passkey registered on this server yet")
+        challenge_b64, challenge_token = _make_webauthn_challenge(conn, "auth", rp_id)
     return {
         "challenge_token": challenge_token,
         "publicKey": {
             "challenge": challenge_b64,
             "rpId": rp_id,
             "timeout": 60000,
-            "userVerification": "required",
+            "userVerification": "preferred",
             "allowCredentials": [
                 {"type": "public-key", "id": c["credential_id"]} for c in creds
             ],
@@ -866,7 +865,8 @@ def webauthn_login_verify(payload: WebAuthnAuthVerifyRequest) -> JSONResponse:
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 
-    rp_id, expected_chal = _verify_webauthn_challenge(payload.challenge_token, "auth")
+    with get_conn() as conn:
+        rp_id, expected_chal = _verify_webauthn_challenge(conn, payload.challenge_token, "auth")
     client_data_raw = _verify_client_data(payload.client_data_json, "webauthn.get", expected_chal, rp_id)
 
     with get_conn() as conn:

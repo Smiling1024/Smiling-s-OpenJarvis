@@ -12,9 +12,18 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+from zoneinfo import ZoneInfo
+
+HKT_TZ = ZoneInfo("Asia/Hong_Kong")
+
+
+def get_logical_today_hkt(now_dt: datetime | None = None) -> str:
+    """Return YYYY-MM-DD in Asia/Hong_Kong shifted back 2 hours (02:00 AM HKT rollover)."""
+    current = now_dt.astimezone(HKT_TZ) if now_dt is not None else datetime.now(HKT_TZ)
+    return (current - timedelta(hours=2)).date().isoformat()
 
 DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
 if DATABASE_URL.startswith("postgres://"):
@@ -331,7 +340,7 @@ def _ddl_for_backend(sqlite_ddl: str) -> str:
 
 def init_db(today_str: str | None = None) -> None:
     """Create schema and run safe migrations without auto-seeding dummy user records."""
-    ts = today_str or date.today().isoformat()
+    ts = today_str or get_logical_today_hkt()
     with get_conn() as conn:
         conn.executescript(
             _ddl_for_backend(
@@ -646,6 +655,15 @@ def init_db(today_str: str | None = None) -> None:
                 alg INTEGER NOT NULL DEFAULT -7,
                 sign_count INTEGER NOT NULL DEFAULT 0,
                 device_label TEXT NOT NULL DEFAULT 'iPhone / iPad Passkey',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS webauthn_challenges (
+                token TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                rp_id TEXT NOT NULL,
+                challenge_b64 TEXT NOT NULL,
+                expires_at BIGINT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -3796,6 +3814,52 @@ def wipe_all_user_data(conn: Any) -> str:
             (k, v),
         )
     return bump_sync_version(conn)
+
+
+def save_webauthn_challenge(
+    conn: Any,
+    token: str,
+    kind: str,
+    rp_id: str,
+    challenge_b64: str,
+    expires_at: int,
+) -> None:
+    """Persist a single-use WebAuthn challenge token in DB and prune expired rows."""
+    now_ts = int(time.time())
+    conn.execute("DELETE FROM webauthn_challenges WHERE expires_at < ?", (now_ts,))
+    conn.execute(
+        """
+        INSERT INTO webauthn_challenges (token, kind, rp_id, challenge_b64, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(token) DO UPDATE SET
+            kind = excluded.kind,
+            rp_id = excluded.rp_id,
+            challenge_b64 = excluded.challenge_b64,
+            expires_at = excluded.expires_at
+        """,
+        (token, kind, rp_id, challenge_b64, int(expires_at)),
+    )
+
+
+def consume_webauthn_challenge(conn: Any, token: str, expected_kind: str) -> dict[str, Any] | None:
+    """Atomically look up, validate expiration/kind, and delete a single-use WebAuthn challenge."""
+    clean = (token or "").strip()
+    if not clean:
+        return None
+    row = conn.execute(
+        "SELECT token, kind, rp_id, challenge_b64, expires_at FROM webauthn_challenges WHERE token = ?",
+        (clean,),
+    ).fetchone()
+    if row is None:
+        return None
+    rec = dict(row)
+    conn.execute("DELETE FROM webauthn_challenges WHERE token = ?", (clean,))
+    if rec.get("kind") != expected_kind:
+        return {"_error": "mismatch"}
+    if int(rec.get("expires_at") or 0) < int(time.time()):
+        return {"_error": "expired"}
+    return rec
+
 
 
 
