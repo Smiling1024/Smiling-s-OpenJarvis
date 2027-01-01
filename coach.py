@@ -21,7 +21,8 @@ OPENJARVIS_CONFIG = Path.home() / ".openjarvis" / "config.toml"
 
 
 def _get_openrouter_api_key() -> str:
-    key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    raw = os.environ.get("OPENROUTER_API_KEY") or ""
+    key = re.sub(r"[\s\r\n]+", "", raw.strip().strip('"').strip("'"))
     if key:
         return key
     env_file = Path.home() / ".openjarvis" / ".env"
@@ -29,7 +30,7 @@ def _get_openrouter_api_key() -> str:
         for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
             line = line.strip()
             if line.startswith("OPENROUTER_API_KEY="):
-                val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                val = re.sub(r"[\s\r\n]+", "", line.split("=", 1)[1].strip().strip('"').strip("'"))
                 if val:
                     return val
     return ""
@@ -130,7 +131,7 @@ Action shapes (0+ items):
 - add_goal: title, category, timeframe, due_date, steps[]
 - add_goal_step: goal_id, title
 - complete_goal_step: step_id|title_match, completed
-Example: User "drank 500ml water" -> {"reply":"Logged 500ml water.","actions":[{"type":"add_water","amount_ml":500}]}.
+Example: User "drank 500ml water" -> {{"reply":"Logged 500ml water.","actions":[{{"type":"add_water","amount_ml":500}}]}}.
 Estimate macros if food has no exact kcal; convert L/cups/lbs; if planning week/day emit dated add_task slots; if pure Q&A return actions:[]."""
 
 
@@ -493,47 +494,58 @@ def apply_actions(date_str: str, actions: list[dict[str, Any]]) -> list[dict[str
     return applied
 
 
-_DEAD_OPENROUTER_MODELS: set[str] = set()
+def _parse_openrouter_error(raw_text: str) -> str:
+    txt = (raw_text or "").strip()
+    if not txt:
+        return "Empty error body"
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict):
+            err = j.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                meta = err.get("metadata")
+                if msg:
+                    return f"{msg} ({meta})" if meta else msg
+            elif err:
+                return str(err)
+            if j.get("message"):
+                return str(j["message"])
+    except Exception:
+        pass
+    return txt[:240]
 
 
-def _run_openrouter_http(prompt: str, timeout: int = 12) -> str:
+def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     api_key = _get_openrouter_api_key()
     if not api_key:
-        raise RuntimeError("Neither `jarvis` CLI nor `OPENROUTER_API_KEY` environment variable is configured")
+        raise RuntimeError("OPENROUTER_API_KEY environment variable is missing or empty.")
 
     env_model = (os.environ.get("OPENROUTER_MODEL") or "").strip()
     if env_model.startswith("openrouter/") and env_model != "openrouter/free" and env_model.count("/") >= 2:
         env_model = env_model[len("openrouter/") :]
     candidates = [
         env_model,
+        "openrouter/free",
         "google/gemini-2.0-flash-exp:free",
         "meta-llama/llama-3.3-70b-instruct:free",
-        "openrouter/free",
     ]
-    models = [m for m in dict.fromkeys(candidates) if m and m not in _DEAD_OPENROUTER_MODELS]
-    if not models:
-        models = ["openrouter/free"]
+    models = [m for m in dict.fromkeys(candidates) if m]
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://liferebuild-jarvis.onrender.com"),
-        "X-Title": "Jarvis Life OS",
+        "HTTP-Referer": "https://onrender.com",
+        "X-Title": "Jarvis",
     }
-    budget = min(12.0, max(3.0, float(timeout)))
-    deadline = time.monotonic() + budget
-    last_err = ""
+    req_timeout = min(20.0, max(5.0, float(timeout)))
+    errors: list[str] = []
     try:
         import httpx  # type: ignore
     except ImportError:
         httpx = None  # type: ignore
 
     for model in models:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.5:
-            last_err = last_err or "OpenRouter request exceeded 12s budget"
-            break
-        req_timeout = min(12.0, max(2.0, remaining))
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
@@ -572,31 +584,48 @@ def _run_openrouter_http(prompt: str, timeout: int = 12) -> str:
                     data = {}
 
             if status == 200:
+                if isinstance(data, dict) and data.get("error"):
+                    err_msg = f"OpenRouter error ({model}): {_parse_openrouter_error(json.dumps(data))}"
+                    errors.append(err_msg)
+                    logger.warning("%s", err_msg)
+                    continue
                 text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
                 if text:
                     return text
-            if status == 404 and model != "openrouter/free":
-                _DEAD_OPENROUTER_MODELS.add(model)
-            last_err = f"OpenRouter HTTP {status} ({model}): {raw_text[:160]}"
-            logger.warning("%s", last_err)
+                err_msg = f"OpenRouter HTTP 200 ({model}): empty completion choices"
+                errors.append(err_msg)
+                logger.warning("%s", err_msg)
+                continue
+
+            detail = _parse_openrouter_error(raw_text)
+            err_msg = f"OpenRouter HTTP {status} ({model}): {detail}"
+            errors.append(err_msg)
+            logger.warning("%s", err_msg)
+            if status in (401, 403):
+                # Invalid / unauthorized API key fails identically across all models
+                raise RuntimeError(err_msg)
+        except RuntimeError:
+            raise
         except Exception as exc:
-            last_err = f"{model}: {exc}"
-            logger.warning("OpenRouter request failed (%s): %s", model, exc)
-    raise RuntimeError(last_err or "OpenRouter request failed")
+            err_msg = f"OpenRouter request error ({model}): {type(exc).__name__}: {exc}"
+            errors.append(err_msg)
+            logger.warning("%s", err_msg)
+
+    raise RuntimeError(" | ".join(errors) if errors else "OpenRouter request failed with no response")
 
 
-def _run_jarvis(prompt: str, timeout: int = 12) -> str:
+def _run_jarvis(prompt: str, timeout: int = 15) -> str:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
     env["NO_COLOR"] = "1"
 
     has_cli = (Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None) and OPENJARVIS_CONFIG.exists()
     if not has_cli:
-        return _run_openrouter_http(prompt, timeout=min(12, timeout))
+        return _run_openrouter_http(prompt, timeout=timeout)
 
     attempts = [None, "openrouter/openrouter/free"]
     last_err = ""
-    cli_timeout = min(12, max(4, int(timeout)))
+    cli_timeout = min(15, max(5, int(timeout)))
     for fallback_model in attempts:
         cmd = [
             JARVIS_BIN,
@@ -615,7 +644,7 @@ def _run_jarvis(prompt: str, timeout: int = 12) -> str:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cli_timeout, env=env)
         except FileNotFoundError:
-            return _run_openrouter_http(prompt, timeout=min(12, timeout))
+            return _run_openrouter_http(prompt, timeout=timeout)
         except subprocess.TimeoutExpired:
             last_err = f"Timed out after {cli_timeout}s"
             logger.warning("jarvis ask timed out (%ss, model=%s), retrying fallback", cli_timeout, fallback_model or "default")
@@ -629,7 +658,7 @@ def _run_jarvis(prompt: str, timeout: int = 12) -> str:
         logger.warning("jarvis ask failed rc=%s model=%s err=%s", proc.returncode, fallback_model or "default", last_err[:200])
 
     if _get_openrouter_api_key():
-        return _run_openrouter_http(prompt, timeout=min(12, timeout))
+        return _run_openrouter_http(prompt, timeout=timeout)
     raise RuntimeError(last_err or "OpenJarvis did not respond in time")
 
 

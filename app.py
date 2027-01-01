@@ -1656,14 +1656,19 @@ async def send_chat(payload: ChatRequest) -> dict[str, Any]:
 
     try:
         reply, applied = await asyncio.to_thread(call_openjarvis_coach, user_text, ds)
-    except RuntimeError as exc:
-        err_text = f"Sorry, OpenJarvis returned an error: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        err_text = f"OpenRouter / Coach Error: {exc}"
         assistant_msg = save_chat_message(ds, "assistant", err_text, [])
+        try:
+            today_snap = get_today_snapshot(ds)
+        except Exception:
+            today_snap = None
         return {
             "ok": False,
+            "error": str(exc),
             "user_message": user_msg,
             "assistant_message": assistant_msg,
-            "today": get_today_snapshot(ds),
+            "today": today_snap,
         }
 
     assistant_msg = save_chat_message(ds, "assistant", reply, applied)
@@ -1749,6 +1754,19 @@ def download_instant_zip() -> FileResponse:
         zip_path,
         media_type="application/zip",
         filename="jarvis-instant.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/jarvis-coach-fix.zip")
+def download_coach_fix_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-coach-fix.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-coach-fix.zip",
         headers={"Cache-Control": "no-store"},
     )
 
