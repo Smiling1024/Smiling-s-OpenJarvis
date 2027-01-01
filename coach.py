@@ -135,8 +135,8 @@ Example: User "drank 500ml water" -> {{"reply":"Logged 500ml water.","actions":[
 Estimate macros if food has no exact kcal; convert L/cups/lbs; if planning week/day emit dated add_task slots; if pure Q&A return actions:[]."""
 
 
-def _extract_json(raw: str) -> dict[str, Any]:
-    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw.strip())
+def _extract_json(raw: str | None) -> dict[str, Any]:
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", (raw or "").strip())
     fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
     if fence_match:
         text = fence_match.group(1)
@@ -516,6 +516,111 @@ def _parse_openrouter_error(raw_text: str) -> str:
     return txt[:240]
 
 
+_FREE_MODELS_CACHE: tuple[float, list[str]] = (0.0, [])
+
+
+def _fetch_active_free_models(headers: dict[str, str], timeout: float = 5.0) -> list[str]:
+    """Fetch currently active `:free` models from OpenRouter /api/v1/models (cached 10 minutes)."""
+    global _FREE_MODELS_CACHE
+    now = time.monotonic()
+    cached_at, cached_list = _FREE_MODELS_CACHE
+    if cached_list and (now - cached_at) < 600.0:
+        return cached_list
+
+    raw_data: dict[str, Any] = {}
+    try:
+        import httpx  # type: ignore
+    except ImportError:
+        httpx = None  # type: ignore
+
+    try:
+        if httpx is not None:
+            resp = httpx.get("https://openrouter.ai/api/v1/models", headers=headers, timeout=timeout)
+            if resp.status_code == 200:
+                raw_data = resp.json()
+        else:
+            import urllib.request
+
+            req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if r.status == 200:
+                    raw_data = json.loads(r.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        logger.warning("Failed to fetch OpenRouter /api/v1/models: %s", exc)
+        return cached_list
+
+    items = raw_data.get("data") if isinstance(raw_data, dict) else None
+    if not isinstance(items, list):
+        return cached_list
+
+    free_ids: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if mid.endswith(":free") and mid != "openrouter/free" and not mid.startswith("~"):
+            free_ids.append(mid)
+
+    def _priority(mid: str) -> tuple[int, str]:
+        low = mid.lower()
+        if "lightning" in low or "gemma-4-26b" in low or "lfm" in low or "30b" in low:
+            return (0, mid)
+        if "ultra" in low or "550b" in low or "reasoning" in low:
+            return (2, mid)
+        return (1, mid)
+
+    free_ids.sort(key=_priority)
+    if free_ids:
+        _FREE_MODELS_CACHE = (now, free_ids)
+    return free_ids
+
+
+def _post_openrouter_chat(
+    model: str,
+    prompt: str,
+    headers: dict[str, str],
+    req_timeout: float,
+    httpx_mod: Any,
+) -> tuple[int, str, dict[str, Any]]:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.2,
+        "max_tokens": 1600,
+    }
+    if httpx_mod is not None:
+        resp = httpx_mod.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=req_timeout,
+        )
+        status = resp.status_code
+        raw_text = resp.text or ""
+        data = resp.json() if status == 200 else {}
+        return status, raw_text, data
+
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=req_timeout) as r:
+            status = r.status
+            raw_text = r.read().decode("utf-8", errors="replace")
+            data = json.loads(raw_text) if status == 200 else {}
+            return status, raw_text, data
+    except urllib.error.HTTPError as he:
+        status = he.code
+        raw_text = he.read().decode("utf-8", errors="replace")
+        return status, raw_text, {}
+
+
 def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     api_key = _get_openrouter_api_key()
     if not api_key:
@@ -524,13 +629,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     env_model = (os.environ.get("OPENROUTER_MODEL") or "").strip()
     if env_model.startswith("openrouter/") and env_model != "openrouter/free" and env_model.count("/") >= 2:
         env_model = env_model[len("openrouter/") :]
-    candidates = [
-        env_model,
-        "openrouter/free",
-        "google/gemini-2.0-flash-exp:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-    ]
-    models = [m for m in dict.fromkeys(candidates) if m]
+    primary_models = [m for m in dict.fromkeys([env_model, "openrouter/free"]) if m]
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -540,69 +639,46 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     }
     req_timeout = min(20.0, max(5.0, float(timeout)))
     errors: list[str] = []
+    tried: set[str] = set()
     try:
         import httpx  # type: ignore
     except ImportError:
         httpx = None  # type: ignore
 
-    for model in models:
-        payload = {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.2,
-            "max_tokens": 900,
-        }
+    def _try_model(model: str) -> str | None:
+        if not model or model in tried:
+            return None
+        tried.add(model)
         try:
-            if httpx is not None:
-                resp = httpx.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=req_timeout,
-                )
-                status = resp.status_code
-                raw_text = resp.text
-                data = resp.json() if status == 200 else {}
-            else:
-                import urllib.error
-                import urllib.request
-
-                req = urllib.request.Request(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=req_timeout) as r:
-                        status = r.status
-                        raw_text = r.read().decode("utf-8", errors="replace")
-                        data = json.loads(raw_text) if status == 200 else {}
-                except urllib.error.HTTPError as he:
-                    status = he.code
-                    raw_text = he.read().decode("utf-8", errors="replace")
-                    data = {}
-
+            status, raw_text, data = _post_openrouter_chat(model, prompt, headers, req_timeout, httpx)
             if status == 200:
                 if isinstance(data, dict) and data.get("error"):
                     err_msg = f"OpenRouter error ({model}): {_parse_openrouter_error(json.dumps(data))}"
                     errors.append(err_msg)
                     logger.warning("%s", err_msg)
-                    continue
-                text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
-                if text:
-                    return text
-                err_msg = f"OpenRouter HTTP 200 ({model}): empty completion choices"
+                    return None
+                choices = data.get("choices") if isinstance(data, dict) else None
+                choice0 = (choices[0] if isinstance(choices, list) and choices else None) or {}
+                msg_obj = choice0.get("message") if isinstance(choice0, dict) else None
+                msg_obj = msg_obj if isinstance(msg_obj, dict) else {}
+                content = (msg_obj.get("content") or "").strip()
+                if not content:
+                    # Some reasoning models place text in reasoning when content is null
+                    reasoning = (msg_obj.get("reasoning") or "").strip()
+                    if reasoning and "{" in reasoning and "}" in reasoning:
+                        content = reasoning
+                if content:
+                    return content
+                err_msg = f"OpenRouter HTTP 200 ({model}): empty or null content"
                 errors.append(err_msg)
                 logger.warning("%s", err_msg)
-                continue
+                return None
 
             detail = _parse_openrouter_error(raw_text)
             err_msg = f"OpenRouter HTTP {status} ({model}): {detail}"
             errors.append(err_msg)
             logger.warning("%s", err_msg)
             if status in (401, 403):
-                # Invalid / unauthorized API key fails identically across all models
                 raise RuntimeError(err_msg)
         except RuntimeError:
             raise
@@ -610,6 +686,18 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
             err_msg = f"OpenRouter request error ({model}): {type(exc).__name__}: {exc}"
             errors.append(err_msg)
             logger.warning("%s", err_msg)
+        return None
+
+    for model in primary_models:
+        res = _try_model(model)
+        if res:
+            return res
+
+    # Primary failed or returned null content -> dynamically fetch active :free models from OpenRouter
+    for fallback_model in _fetch_active_free_models(headers)[:4]:
+        res = _try_model(fallback_model)
+        if res:
+            return res
 
     raise RuntimeError(" | ".join(errors) if errors else "OpenRouter request failed with no response")
 
@@ -769,10 +857,11 @@ Rules:
                 "SELECT COALESCE(MAX(sort_order), 0) FROM tasks WHERE date = ?", (date_str,)
             ).fetchone()[0]
             for idx, blk in enumerate(clean_sched, start=1):
-                if blk["title"].strip().lower() in existing_titles:
+                blk_title = (blk.get("title") or "").strip()
+                if blk_title.lower() in existing_titles:
                     conn.execute(
                         "UPDATE tasks SET scheduled_time = ?, duration_min = ?, category = ? WHERE date = ? AND lower(title) = ?",
-                        (blk["time"], blk["duration_min"], blk["category"], date_str, blk["title"].strip().lower()),
+                        (blk["time"], blk["duration_min"], blk["category"], date_str, blk_title.lower()),
                     )
                 else:
                     conn.execute(
@@ -911,9 +1000,9 @@ def _fetch_url_text(url: str) -> tuple[str, str]:
 
 def analyze_reading_page(date_str: str, url: str = "", text: str = "", question: str = "") -> dict[str, Any]:
     """Read a URL or pasted text and produce Traditional Chinese structured advice + actionable tasks."""
-    source_url = url.strip()
+    source_url = (url or "").strip()
     source_title = "Pasted Note"
-    content = text.strip()
+    content = (text or "").strip()
 
     if source_url and not content:
         source_title, content = _fetch_url_text(source_url)
@@ -923,7 +1012,7 @@ def analyze_reading_page(date_str: str, url: str = "", text: str = "", question:
     if not content:
         raise ValueError("Please provide a valid URL or paste some text to analyze.")
 
-    q = question.strip() or "請幫我摘要重點，並告訴我對我而言最好的解決方案與行動建議。"
+    q = (question or "").strip() or "請幫我摘要重點，並告訴我對我而言最好的解決方案與行動建議。"
     snapshot = get_today_snapshot(date_str)
     goals_titles = [g["title"] for g in snapshot["goals"][:5]]
 
@@ -1439,10 +1528,10 @@ Return ONLY valid JSON:
             """,
             (
                 habit_id,
-                target_name.strip(),
-                target_type.strip() or "habit",
+                (target_name or "").strip(),
+                (target_type or "").strip() or "habit",
                 max(0, int(days_lapsed)),
-                reason.strip(),
+                (reason or "").strip(),
                 solution,
             ),
         )
@@ -1596,9 +1685,9 @@ def _refresh_ms_graph_token(raw_cfg: dict[str, str]) -> str | None:
     import urllib.parse
     import urllib.request
 
-    refresh = raw_cfg.get("ms_graph_refresh_token", "").strip()
-    client_id = raw_cfg.get("ms_graph_client_id", "").strip()
-    tenant = raw_cfg.get("ms_graph_tenant_id", "common").strip() or "common"
+    refresh = (raw_cfg.get("ms_graph_refresh_token") or "").strip()
+    client_id = (raw_cfg.get("ms_graph_client_id") or "").strip()
+    tenant = (raw_cfg.get("ms_graph_tenant_id") or "common").strip() or "common"
     if not refresh or not client_id:
         return None
     url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
@@ -1631,7 +1720,7 @@ def fetch_ms_graph_messages(raw_cfg: dict[str, str], top: int = 12) -> list[dict
     import urllib.error
     import urllib.request
 
-    token = raw_cfg.get("ms_graph_access_token", "").strip()
+    token = (raw_cfg.get("ms_graph_access_token") or "").strip()
     if not token:
         token = _refresh_ms_graph_token(raw_cfg) or ""
     if not token:
@@ -1693,9 +1782,9 @@ def process_email_record(
             """,
             (
                 message_id,
-                subject.strip() or "(No Subject)",
-                sender.strip(),
-                received_at.strip(),
+                (subject or "").strip() or "(No Subject)",
+                (sender or "").strip(),
+                (received_at or "").strip(),
                 ev["category"],
                 ev["summary"],
                 ev["action_title"],
@@ -1711,7 +1800,7 @@ def process_email_record(
         "schedule": "課表/停課異動",
         "deadline": "重要截止日",
     }.get(ev["category"], "重要通知")
-    push_title = f"[{cat_lbl}] {subject.strip() or '重要通知'}"
+    push_title = f"[{cat_lbl}] {(subject or '').strip() or '重要通知'}"
     sent_cnt, _, _ = send_web_push_to_all(push_title[:100], ev["summary"][:220], url="/", tag=f"sentinel-{row['id']}")
     if sent_cnt > 0:
         with get_conn() as conn:
@@ -1735,7 +1824,7 @@ def run_email_sentinel_cycle() -> dict[str, Any]:
         raw_cfg = get_sentinel_config_raw(conn)
         seen_ids = {r["message_id"] for r in conn.execute("SELECT message_id FROM seen_emails").fetchall()}
 
-    if not (raw_cfg["ms_graph_access_token"].strip() or (raw_cfg["ms_graph_refresh_token"].strip() and raw_cfg["ms_graph_client_id"].strip())):
+    if not ((raw_cfg.get("ms_graph_access_token") or "").strip() or ((raw_cfg.get("ms_graph_refresh_token") or "").strip() and (raw_cfg.get("ms_graph_client_id") or "").strip())):
         status_msg = "MS Graph not connected"
         with get_conn() as conn:
             conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
