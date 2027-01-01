@@ -62,7 +62,10 @@ button { cursor: pointer; border: none; background: transparent; }
 .app-container {
   max-width: 960px;
   margin: 0 auto;
-  padding: 26px 22px calc(116px + env(safe-area-inset-bottom, 0px));
+  padding: 26px 22px calc(120px + env(safe-area-inset-bottom, 0px));
+  padding-top: max(18px, env(safe-area-inset-top));
+  padding-right: max(22px, env(safe-area-inset-right));
+  padding-left: max(22px, env(safe-area-inset-left));
 }
 
 .view { display: none; }
@@ -246,6 +249,7 @@ button { cursor: pointer; border: none; background: transparent; }
   align-items: flex-start;
   justify-content: space-between;
   gap: 16px;
+  padding-top: 8px;
   margin-bottom: 24px;
 }
 
@@ -524,16 +528,18 @@ input[type="range"].os-slider::-webkit-slider-thumb {
 .bottom-nav {
   position: fixed;
   left: 50%;
-  bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+  bottom: 0;
   transform: translateX(-50%);
-  width: min(680px, calc(100vw - 14px));
-  height: 62px;
-  padding: 0 6px;
-  border-radius: 22px;
-  background: rgba(20, 22, 25, 0.92);
+  width: min(680px, 100vw);
+  height: auto;
+  min-height: 62px;
+  padding: 6px 6px max(16px, env(safe-area-inset-bottom));
+  border-radius: 22px 22px 0 0;
+  background: rgba(20, 22, 25, 0.94);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
   border: 1px solid var(--border-strong);
+  border-bottom: none;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr)) 58px repeat(3, minmax(0, 1fr));
   align-items: center;
@@ -580,15 +586,6 @@ input[type="range"].os-slider::-webkit-slider-thumb {
 }
 .coach-fab:hover { transform: scale(1.06); }
 .coach-fab:active { transform: scale(0.95); }
-
-@media (max-width: 440px) {
-  .bottom-nav {
-    grid-template-columns: repeat(3, minmax(0, 1fr)) 48px repeat(3, minmax(0, 1fr));
-    padding: 0 4px;
-  }
-  .bnav-btn { font-size: 0.55rem; }
-  .coach-fab { width: 44px; height: 44px; }
-}
 
 /* ---- Modals & Coach Sheet ---- */
 
@@ -678,7 +675,7 @@ input[type="range"].os-slider::-webkit-slider-thumb {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: max(24px, env(safe-area-inset-top)) 24px max(24px, env(safe-area-inset-bottom));
 }
 .login-gate.hidden { display: none; }
 
@@ -698,8 +695,8 @@ input[type="range"].os-slider::-webkit-slider-thumb {
 
 .toast-stack {
   position: fixed;
-  top: 18px;
-  right: 18px;
+  top: max(18px, calc(env(safe-area-inset-top, 0px) + 8px));
+  right: max(18px, env(safe-area-inset-right, 0px));
   z-index: 120;
   display: flex;
   flex-direction: column;
@@ -1423,6 +1420,8 @@ body.companion-mode #coach-modal .coach-sheet {
   max-width: 100%;
   height: 100dvh;
   max-height: 100dvh;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
   border-radius: 0;
   border: none;
 }
@@ -1548,6 +1547,81 @@ body.companion-mode #coach-close-btn {
   font-size: 0.73rem;
   color: var(--text-muted);
 }
+
+/* ---- Mission Complete Micro-Shake & Pop Animation ---- */
+
+@keyframes missionCompletePop {
+  0% { transform: scale(1) rotate(0deg); }
+  22% { transform: scale(1.028) rotate(-1.3deg); }
+  48% { transform: scale(1.036) rotate(1.3deg); }
+  74% { transform: scale(1.012) rotate(-0.5deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+.mission-pop {
+  animation: missionCompletePop 380ms var(--ease);
+}
+
+/* ---- Compact Proportional Mobile Scaling (iPhone <= 640px; iPad >= 768px untouched) ---- */
+
+@media (max-width: 640px) {
+  .app-container {
+    padding-top: max(18px, env(safe-area-inset-top));
+    padding-right: max(12px, env(safe-area-inset-right));
+    padding-bottom: calc(104px + env(safe-area-inset-bottom, 0px));
+    padding-left: max(12px, env(safe-area-inset-left));
+  }
+
+  .card {
+    padding: 12px;
+    border-radius: 14px;
+  }
+
+  .card-title,
+  .dash-date {
+    font-size: 16px;
+  }
+
+  .bar7-wrap,
+  .prog-chart-wrap {
+    height: 140px;
+  }
+
+  .fin-donut-wrap {
+    width: 140px;
+    height: 140px;
+  }
+
+  .bottom-nav {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) 46px repeat(3, minmax(0, 1fr));
+    min-height: 56px;
+    padding: 5px max(2px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(2px, env(safe-area-inset-left));
+  }
+
+  .bnav-btn {
+    font-size: 9px;
+    padding: 0 1px;
+    height: 44px;
+    gap: 2px;
+  }
+
+  .bnav-btn svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  .coach-fab {
+    width: 42px;
+    height: 42px;
+    margin-top: -12px;
+  }
+
+  .coach-fab svg {
+    width: 18px;
+    height: 18px;
+  }
+}
+
 
 
 

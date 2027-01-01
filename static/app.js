@@ -80,6 +80,21 @@
     if (show) setTimeout(() => $("login-password")?.focus(), 100);
   }
 
+  function triggerMissionPop(btnSelector) {
+    try {
+      if (navigator.vibrate) navigator.vibrate(15);
+    } catch (_) {}
+    requestAnimationFrame(() => {
+      document.querySelectorAll(btnSelector).forEach((btn) => {
+        const row = btn.closest(".plan-row, .habit-item, .radar-item") || btn;
+        row.classList.remove("mission-pop");
+        void row.offsetWidth;
+        row.classList.add("mission-pop");
+        setTimeout(() => row.classList.remove("mission-pop"), 420);
+      });
+    });
+  }
+
   function scheduleScorecardRefresh() {
     clearTimeout(state.scorecardTimer);
     state.scorecardTimer = setTimeout(() => {
@@ -2534,6 +2549,7 @@
           if (nextDone) t.progress_pct = 100;
           syncTaskIntoRadar(state.data, t);
           patchTasksUI(state.data);
+          if (nextDone) triggerMissionPop(`[data-task-toggle="${rawId}"]`);
         }
         (async () => {
           const realId = await resolveRealId(rawId);
@@ -2581,6 +2597,7 @@
           if (tMain) { tMain.progress_pct = nextP; tMain.completed = nextP >= 100; }
           syncTaskIntoRadar(state.data, t);
           patchTasksUI(state.data);
+          if (nextP >= 100) triggerMissionPop(`[data-task-toggle="${rawId}"]`);
         }
         toast(nextP >= 100 ? "Task completed ✓" : `Progress ${nextP}%`);
         (async () => {
@@ -2659,6 +2676,7 @@
         h.streak = Math.max(0, Number(h.streak || 0) + (nextDone ? 1 : -1));
         h.log_mode = state.data?.settings?.low_energy_mode ? "bare_minimum" : "full";
         patchHabitsUI(state.data);
+        if (nextDone) triggerMissionPop(`[data-habit-toggle="${rawId}"]`);
         if (nextDone && h.log_category && h.log_category !== "none") {
           navigateToLogCategory(h.log_category, h.title);
         }
