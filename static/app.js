@@ -232,6 +232,152 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  /* ---- Optimistic UI & Targeted Section Patchers ---- */
+  function cloneData(d) {
+    return d ? JSON.parse(JSON.stringify(d)) : null;
+  }
+
+  function computeGrade(score) {
+    const s = Math.max(0, Math.min(100, Number(score || 0)));
+    if (s >= 97) return "A+";
+    if (s >= 93) return "A";
+    if (s >= 90) return "A-";
+    if (s >= 87) return "B+";
+    if (s >= 83) return "B";
+    if (s >= 80) return "B-";
+    if (s >= 77) return "C+";
+    if (s >= 73) return "C";
+    if (s >= 70) return "C-";
+    if (s >= 60) return "D";
+    return "F";
+  }
+
+  function habitAppliesToday(rec, isoDate) {
+    const r = String(rec || "daily").trim().toLowerCase();
+    if (!r || r === "daily") return true;
+    const [y, m, d] = isoDate.split("-").map(Number);
+    const wd = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][new Date(y, m - 1, d).getDay()];
+    return r.split(",").map((x) => x.trim().slice(0, 3)).includes(wd);
+  }
+
+  function computeTaskUrgencyLocal(t, anchorISO) {
+    const completed = !!t.completed;
+    const imp = Math.max(1, Math.min(10, Number(t.importance || 5)));
+    const prog = completed ? 100 : Math.max(0, Math.min(100, Number(t.progress_pct || 0)));
+    const dl = (t.deadline_date || "").trim() || t.date || anchorISO;
+    const d1 = new Date(dl + "T00:00:00");
+    const d0 = new Date(anchorISO + "T00:00:00");
+    const daysLeft = isNaN(d1) || isNaN(d0) ? 7 : Math.round((d1 - d0) / 86400000);
+    let urgency = 0;
+    if (!completed && prog < 100) {
+      const boost = daysLeft <= 0 ? 4.8 : daysLeft === 1 ? 4.2 : daysLeft <= 3 ? 3.8 : daysLeft <= 7 ? 2.2 : daysLeft <= 14 ? 1.0 : 0.0;
+      urgency = Math.min(10, Math.round((imp + boost * ((100 - prog) / 100)) * 10) / 10);
+    }
+    const tier = urgency >= 8 ? "critical" : urgency >= 5 ? "medium" : "low";
+    return { ...t, completed, importance: imp, progress_pct: prog, deadline_date: dl, days_left: daysLeft, urgency_score: urgency, urgency_tier: tier };
+  }
+
+  function recomputeLocalSummary(data) {
+    if (!data) return data;
+    const ds = data.date || state.date;
+    const settings = data.settings || {};
+    const tasks = data.tasks || [];
+    const habits = data.habits || [];
+    habits.forEach((h) => {
+      h.scheduled_today = habitAppliesToday(h.recurrence, ds);
+    });
+    const scheduled = habits.filter((h) => h.scheduled_today);
+    data.scheduled_routines = scheduled;
+
+    const nutrition = data.nutrition || [];
+    const water = data.water || [];
+    const workouts = data.workouts || [];
+    const studyLogs = data.study_logs || [];
+    const practiceLogs = data.practice_logs || [];
+
+    const tasksDone = tasks.filter((t) => t.completed).length;
+    const habitsDone = scheduled.filter((h) => h.completed).length;
+    const habitsTotal = scheduled.length;
+    const totalCal = nutrition.reduce((a, n) => a + Number(n.calories || 0), 0);
+    const totalP = Math.round(nutrition.reduce((a, n) => a + Number(n.protein_g || 0), 0) * 10) / 10;
+    const totalC = Math.round(nutrition.reduce((a, n) => a + Number(n.carbs_g || 0), 0) * 10) / 10;
+    const totalF = Math.round(nutrition.reduce((a, n) => a + Number(n.fat_g || 0), 0) * 10) / 10;
+    const totalWater = water.reduce((a, w) => a + Number(w.amount_ml || 0), 0);
+    const totalVol = Math.round(workouts.reduce((a, w) => a + Number(w.sets || 0) * Number(w.reps || 0) * Number(w.weight_kg || 0), 0) * 10) / 10;
+    const totalSets = workouts.reduce((a, w) => a + Number(w.sets || 0), 0);
+
+    const calGoal = Math.max(1, Number(settings.calorie_goal || 2100));
+    const waterGoal = Math.max(1, Number(settings.water_goal_ml || 2500));
+    const woGoal = Math.max(1, Number(settings.workout_goal_volume || 4500) * 0.4);
+    const taskRatio = tasks.length ? tasksDone / tasks.length : 1.0;
+    const habitRatio = habitsTotal ? habitsDone / habitsTotal : 1.0;
+    const waterRatio = Math.min(1.0, totalWater / waterGoal);
+    const calRatio = Math.min(1.0, totalCal / calGoal);
+    const nutScore = totalCal <= calGoal * 1.15 ? calRatio : Math.max(0.5, 1.0 - (totalCal - calGoal * 1.15) / 1000);
+    const woRatio = workouts.length ? Math.min(1.0, totalVol / woGoal) : 0.0;
+    const healthScore = waterRatio * 0.35 + nutScore * 0.35 + woRatio * 0.30;
+    const lifeScore = Math.round(habitRatio * 40 + taskRatio * 30 + healthScore * 30);
+
+    data.summary = {
+      ...(data.summary || {}),
+      life_score: lifeScore,
+      letter_grade: data.rest_mode?.active ? "REST" : computeGrade(lifeScore),
+      tasks_done: tasksDone,
+      tasks_total: tasks.length,
+      habits_done: habitsDone,
+      habits_total: habitsTotal,
+      calories: totalCal,
+      protein_g: totalP,
+      carbs_g: totalC,
+      fat_g: totalF,
+      water_ml: totalWater,
+      workout_volume_kg: totalVol,
+      workout_sets: totalSets,
+      study_min: studyLogs.reduce((a, s) => a + Number(s.duration_min || 0), 0),
+      practice_min: practiceLogs.reduce((a, p) => a + Number(p.duration_min || 0), 0),
+    };
+    return data;
+  }
+
+  function patchTasksUI(data) {
+    recomputeLocalSummary(data);
+    renderEmergencyRadar(data);
+    renderDashboard(data);
+    renderPlanTasks(data);
+    if (state.tab === "plan" && state.planSub === "schedule") {
+      if (!state.scheduleRange.by_date) state.scheduleRange.by_date = {};
+      state.scheduleRange.by_date[data.date] = data.tasks || [];
+      renderSchedule();
+    }
+  }
+
+  function patchHabitsUI(data) {
+    recomputeLocalSummary(data);
+    renderRoutines(data);
+    renderDashboard(data);
+  }
+
+  function patchHealthUI(data, refreshProgression = false) {
+    recomputeLocalSummary(data);
+    renderMoreHealth(data, !refreshProgression);
+    renderDashboard(data);
+  }
+
+  function patchStudyPracticeUI(data, refreshProgression = false) {
+    recomputeLocalSummary(data);
+    renderPracticeAndStudy(data, !refreshProgression);
+    renderDashboard(data);
+  }
+
+  function patchWellbeingUI(data) {
+    renderMoreWellbeing(data);
+    renderDashboard(data);
+  }
+
+  function patchGoalsUI(data) {
+    renderGoals(data);
+  }
+
   /* ---- Renderers ---- */
   function renderAll(data) {
     renderRestBanner(data);
@@ -240,8 +386,8 @@
     renderPlanTasks(data);
     renderRoutines(data);
     renderGoals(data);
-    renderMoreHealth(data);
-    renderPracticeAndStudy(data);
+    renderMoreHealth(data, false);
+    renderPracticeAndStudy(data, false);
     renderMoreWellbeing(data);
     renderCopilot(data);
     renderMonthlyReview(data);
@@ -585,7 +731,7 @@
     $("hourly-slots-wrap").innerHTML = slotHtml + unschedHtml;
   }
 
-  function renderPracticeAndStudy(data) {
+  function renderPracticeAndStudy(data, skipFetch = false) {
     const skills = data.practice_skills || [];
     const curSel = $("pr-select")?.value || $("ql-pr-select")?.value || (skills[0]?.name || "");
     [ $("pr-select"), $("ql-pr-select") ].forEach((sel) => {
@@ -618,7 +764,7 @@
         : `<div class="empty-state">No study sessions logged on ${data.date}.</div>`;
     }
 
-    loadPracticeProgression($("pr-select")?.value || "");
+    if (!skipFetch) loadPracticeProgression($("pr-select")?.value || "");
   }
 
   async function loadPracticeProgression(skill = "") {
@@ -905,7 +1051,7 @@
       ${recs ? `<ul style="margin:6px 0 0 18px;padding:0;color:var(--text-muted);">${recs}</ul>` : ""}`;
   }
 
-  function renderMoreHealth(data) {
+  function renderMoreHealth(data, skipFetch = false) {
     const { summary, settings, workouts, workout_templates, nutrition, health_insight, body_weight, workout_insight } = data;
     $("health-date-lbl").textContent = data.date === localISO() ? `Today · ${data.date.slice(5)}` : data.date;
     if (body_weight?.weight_kg != null) {
@@ -947,7 +1093,7 @@
           .join("")
       : `<div class="empty-state">No meals logged on ${data.date}.</div>`;
 
-    loadProgression($("ex-select")?.value || "");
+    if (!skipFetch) loadProgression($("ex-select")?.value || "");
   }
 
   async function loadProgression(exercise = "") {
@@ -1787,13 +1933,40 @@
       await loadSnapshot();
     });
 
+    const pendingCreates = new Map();
+
+    async function resolveRealId(id) {
+      const n = Number(id);
+      if (n < 0 && pendingCreates.has(n)) {
+        return await pendingCreates.get(n);
+      }
+      return n;
+    }
+
+    function syncTaskIntoRadar(data, task) {
+      if (!data.emergency_radar) data.emergency_radar = [];
+      const u = computeTaskUrgencyLocal(task, data.date || state.date);
+      data.emergency_radar = data.emergency_radar.filter((x) => Number(x.id) !== Number(task.id));
+      if (u.urgency_score > 0 && !u.completed) {
+        data.emergency_radar.push(u);
+        data.emergency_radar.sort((a, b) => (b.urgency_score - a.urgency_score) || (b.importance - a.importance) || (a.days_left - b.days_left));
+      }
+    }
+
     // Task & Routine toggle / delete / edit / detail across Dashboard, Schedule & Plan
     document.addEventListener("click", async (e) => {
       const alertDismiss = e.target.closest("[data-alert-dismiss]");
       if (alertDismiss) {
-        const res = await api(`/api/sentinel/alerts/${alertDismiss.dataset.alertDismiss}/dismiss?date=${encodeURIComponent(state.date)}`, { method: "POST" });
-        if (res.today) { state.data = res.today; renderAll(res.today); }
+        const aid = Number(alertDismiss.dataset.alertDismiss);
+        const snap = cloneData(state.data);
+        if (state.data?.email_alerts) {
+          state.data.email_alerts = state.data.email_alerts.filter((a) => Number(a.id) !== aid);
+          renderEmailAlerts(state.data);
+        }
         toast("Alert dismissed");
+        api(`/api/sentinel/alerts/${aid}/dismiss?date=${encodeURIComponent(state.date)}`, { method: "POST" })
+          .then((res) => { if (res.today) { state.data = res.today; renderEmailAlerts(res.today); } })
+          .catch((err) => { state.data = snap; if (snap) renderEmailAlerts(snap); toast(err.message); });
         return;
       }
       const alertPlan = e.target.closest("[data-alert-plan]");
@@ -1805,44 +1978,112 @@
       }
       const tg = e.target.closest("[data-task-toggle]");
       if (tg) {
-        const d = await api(`/api/tasks/${tg.dataset.taskToggle}?date=${encodeURIComponent(state.date)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ completed: tg.dataset.done !== "1" }),
+        const rawId = Number(tg.dataset.taskToggle);
+        const nextDone = tg.dataset.done !== "1";
+        const snap = cloneData(state.data);
+        const t = (state.data?.tasks || []).find((x) => Number(x.id) === rawId);
+        if (t) {
+          t.completed = nextDone;
+          if (nextDone) t.progress_pct = 100;
+          syncTaskIntoRadar(state.data, t);
+          patchTasksUI(state.data);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/tasks/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, {
+            method: "PATCH",
+            body: JSON.stringify({ completed: nextDone }),
+          });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchTasksUI(snap); }
+          toast(`Sync failed: ${err.message}`);
         });
-        state.data = d;
-        renderAll(d);
         return;
       }
       const del = e.target.closest("[data-task-del]");
       if (del) {
-        const d = await api(`/api/tasks/${del.dataset.taskDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-        state.data = d;
-        renderAll(d);
+        const rawId = Number(del.dataset.taskDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.tasks = (state.data.tasks || []).filter((x) => Number(x.id) !== rawId);
+          state.data.emergency_radar = (state.data.emergency_radar || []).filter((x) => Number(x.id) !== rawId);
+          patchTasksUI(state.data);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/tasks/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchTasksUI(snap); }
+          toast(`Delete failed: ${err.message}`);
+        });
         return;
       }
       const progBtn = e.target.closest("[data-task-prog]");
       if (progBtn) {
+        const rawId = Number(progBtn.dataset.taskProg);
         const nextP = Number(progBtn.dataset.nextProg || 25);
-        const d = await api(`/api/tasks/${progBtn.dataset.taskProg}?date=${encodeURIComponent(state.date)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ progress_pct: nextP }),
-        });
-        state.data = d;
-        renderAll(d);
+        const snap = cloneData(state.data);
+        const t = (state.data?.tasks || []).find((x) => Number(x.id) === rawId)
+          || (state.data?.emergency_radar || []).find((x) => Number(x.id) === rawId);
+        if (t) {
+          t.progress_pct = nextP;
+          t.completed = nextP >= 100;
+          const tMain = (state.data?.tasks || []).find((x) => Number(x.id) === rawId);
+          if (tMain) { tMain.progress_pct = nextP; tMain.completed = nextP >= 100; }
+          syncTaskIntoRadar(state.data, t);
+          patchTasksUI(state.data);
+        }
         toast(nextP >= 100 ? "Task completed ✓" : `Progress ${nextP}%`);
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/tasks/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, {
+            method: "PATCH",
+            body: JSON.stringify({ progress_pct: nextP }),
+          });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchTasksUI(snap); }
+          toast(`Sync failed: ${err.message}`);
+        });
         return;
       }
       const stDel = e.target.closest("[data-study-del]");
       if (stDel) {
-        const d = await api(`/api/study/${stDel.dataset.studyDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-        state.data = d;
-        renderAll(d);
+        const rawId = Number(stDel.dataset.studyDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.study_logs = (state.data.study_logs || []).filter((x) => Number(x.id) !== rawId);
+          patchStudyPracticeUI(state.data, false);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/study/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, false); }
+          toast(`Delete failed: ${err.message}`);
+        });
         return;
       }
       const prDel = e.target.closest("[data-pr-del]");
       if (prDel) {
-        const res = await api(`/api/practice/logs/${prDel.dataset.prDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-        if (res.today) { state.data = res.today; renderAll(res.today); }
+        const rawId = Number(prDel.dataset.prDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.practice_logs = (state.data.practice_logs || []).filter((x) => Number(x.id) !== rawId);
+          patchStudyPracticeUI(state.data, false);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/practice/logs/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+          loadPracticeProgression($("pr-select")?.value || "");
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, true); }
+          toast(`Delete failed: ${err.message}`);
+        });
         return;
       }
       const hEdit = e.target.closest("[data-habit-edit]");
@@ -1862,35 +2103,56 @@
       const hToggle = e.target.closest("[data-habit-toggle]");
       if (hToggle) {
         e.stopPropagation();
-        const hid = hToggle.dataset.habitToggle;
-        const d = await api(`/api/habits/${hid}/toggle`, {
-          method: "POST",
-          body: JSON.stringify({ date: state.date }),
-        });
-        state.data = d;
-        renderAll(d);
-        const tog = d.toggled_habit;
-        if (tog?.completed && tog.log_category && tog.log_category !== "none") {
-          navigateToLogCategory(tog.log_category, tog.title);
+        const rawId = Number(hToggle.dataset.habitToggle);
+        const snap = cloneData(state.data);
+        const h = (state.data?.habits || []).find((x) => Number(x.id) === rawId);
+        if (!h) return;
+        const nextDone = !h.completed;
+        h.completed = nextDone;
+        h.streak = Math.max(0, Number(h.streak || 0) + (nextDone ? 1 : -1));
+        h.log_mode = state.data?.settings?.low_energy_mode ? "bare_minimum" : "full";
+        patchHabitsUI(state.data);
+        if (nextDone && h.log_category && h.log_category !== "none") {
+          navigateToLogCategory(h.log_category, h.title);
         }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/habits/${realId}/toggle?lite=1`, {
+            method: "POST",
+            body: JSON.stringify({ date: state.date, completed: nextDone }),
+          });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchHabitsUI(snap); }
+          toast(`Sync failed: ${err.message}`);
+        });
         return;
       }
       const hDet = e.target.closest("[data-habit-detail]");
       if (hDet) {
-        openHabitDetail(Number(hDet.dataset.habitDetail));
+        const hid = Number(hDet.dataset.habitDetail);
+        if (hid > 0) openHabitDetail(hid);
       }
     });
 
     // Low-Energy / Bare-Minimum Mode toggle (Dashboard & Routines)
     const toggleLowEnergy = async () => {
       const cur = !!state.data?.settings?.low_energy_mode;
-      const d = await api("/api/settings/low-energy", {
+      const snap = cloneData(state.data);
+      if (state.data?.settings) {
+        state.data.settings.low_energy_mode = !cur;
+        patchHabitsUI(state.data);
+      }
+      toast(!cur ? "Low-Energy Mode ON (Bare-Minimum active)" : "Low-Energy Mode OFF (Full routines)");
+      api("/api/settings/low-energy", {
         method: "PUT",
         body: JSON.stringify({ enabled: !cur, date: state.date }),
-      });
-      state.data = d;
-      renderAll(d);
-      toast(!cur ? "Low-Energy Mode ON (Bare-Minimum active)" : "Low-Energy Mode OFF (Full routines)");
+      })
+        .then((d) => { state.data = d; patchHabitsUI(d); })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHabitsUI(snap); }
+          toast(err.message);
+        });
     };
     $("dash-low-energy-btn")?.addEventListener("click", toggleLowEnergy);
     $("routines-low-energy-btn")?.addEventListener("click", toggleLowEnergy);
@@ -1933,14 +2195,20 @@
         const hid = Number(lvlBtn.dataset.habitLevelup);
         const h = (state.data?.habits || []).find((x) => Number(x.id) === hid);
         if (h) {
+          const snap = cloneData(state.data);
           const nextT = Math.min((h.difficulty_tiers || []).length || h.difficulty_tier + 1, h.difficulty_tier + 1);
-          const d = await api(`/api/habits/${hid}?date=${encodeURIComponent(state.date)}`, {
+          h.difficulty_tier = nextT;
+          if ((h.difficulty_tiers || [])[nextT - 1]) h.current_tier_label = h.difficulty_tiers[nextT - 1];
+          h.level_up_eligible = h.streak >= 7 && (!(h.difficulty_tiers || []).length || nextT < h.difficulty_tiers.length);
+          patchHabitsUI(state.data);
+          toast(`${h.title} leveled up to Tier ${nextT} ↑`);
+          api(`/api/habits/${hid}?date=${encodeURIComponent(state.date)}&lite=1`, {
             method: "PATCH",
             body: JSON.stringify({ difficulty_tier: nextT }),
+          }).catch((err) => {
+            if (snap) { state.data = snap; patchHabitsUI(snap); }
+            toast(err.message);
           });
-          state.data = d;
-          renderAll(d);
-          toast(`${h.title} leveled up to Tier ${nextT} ↑`);
         }
       }
     });
@@ -2101,14 +2369,22 @@
       const btn = e.target.closest("[data-set-tier]");
       if (!btn || !activeHabitId) return;
       const tier = Number(btn.dataset.setTier);
-      const d = await api(`/api/habits/${activeHabitId}?date=${encodeURIComponent(state.date)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ difficulty_tier: tier }),
-      });
-      state.data = d;
-      renderAll(d);
+      const snap = cloneData(state.data);
+      const h = (state.data?.habits || []).find((x) => Number(x.id) === Number(activeHabitId));
+      if (h) {
+        h.difficulty_tier = tier;
+        if ((h.difficulty_tiers || [])[tier - 1]) h.current_tier_label = h.difficulty_tiers[tier - 1];
+        patchHabitsUI(state.data);
+      }
       document.querySelectorAll("#hd-tiers-bar [data-set-tier]").forEach((x) => x.classList.toggle("active", Number(x.dataset.setTier) === tier));
       toast(`Adjusted to Tier ${tier} ✓`);
+      api(`/api/habits/${activeHabitId}?date=${encodeURIComponent(state.date)}&lite=1`, {
+        method: "PATCH",
+        body: JSON.stringify({ difficulty_tier: tier }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; patchHabitsUI(snap); }
+        toast(err.message);
+      });
     });
     $("hd-levelup-btn")?.addEventListener("click", async () => {
       if (!activeHabitId) return;
@@ -2121,14 +2397,21 @@
           <div style="margin-top:6px;">${esc(res.rationale)}</div>
           ${res.ready ? `<button id="hd-apply-lvl" class="btn-primary" type="button" style="margin-top:8px;height:30px;font-size:0.76rem;">Apply Tier ${res.suggested_tier}</button>` : ""}`;
         $("hd-apply-lvl")?.addEventListener("click", async () => {
-          const d = await api(`/api/habits/${activeHabitId}?date=${encodeURIComponent(state.date)}`, {
+          const snap = cloneData(state.data);
+          const h = (state.data?.habits || []).find((x) => Number(x.id) === Number(activeHabitId));
+          if (h) {
+            h.difficulty_tier = res.suggested_tier;
+            if ((h.difficulty_tiers || [])[res.suggested_tier - 1]) h.current_tier_label = h.difficulty_tiers[res.suggested_tier - 1];
+            patchHabitsUI(state.data);
+          }
+          toast(`Upgraded to Tier ${res.suggested_tier} ✓`);
+          api(`/api/habits/${activeHabitId}?date=${encodeURIComponent(state.date)}&lite=1`, {
             method: "PATCH",
             body: JSON.stringify({ difficulty_tier: res.suggested_tier }),
+          }).catch((err) => {
+            if (snap) { state.data = snap; patchHabitsUI(snap); }
+            toast(err.message);
           });
-          state.data = d;
-          renderAll(d);
-          openHabitDetail(activeHabitId);
-          toast(`Upgraded to Tier ${res.suggested_tier} ✓`);
         });
       } catch (err) { toast(err.message); }
       finally { $("hd-levelup-btn").disabled = false; $("hd-levelup-btn").textContent = "Level-Up Check"; }
@@ -2144,14 +2427,24 @@
     });
     $("cm-confirm-btn")?.addEventListener("click", async () => {
       if (!pendingDeleteHabitId) return;
-      const delId = pendingDeleteHabitId;
+      const rawId = Number(pendingDeleteHabitId);
       pendingDeleteHabitId = null;
-      const d = await api(`/api/habits/${delId}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
+      const snap = cloneData(state.data);
       $("confirm-modal")?.classList.remove("open");
       $("habit-modal")?.classList.remove("open");
-      state.data = d;
-      renderAll(d);
+      if (state.data) {
+        state.data.habits = (state.data.habits || []).filter((x) => Number(x.id) !== rawId);
+        patchHabitsUI(state.data);
+      }
       toast("Routine deleted ✓");
+      (async () => {
+        const realId = await resolveRealId(rawId);
+        if (!(realId > 0)) return;
+        await api(`/api/habits/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+      })().catch((err) => {
+        if (snap) { state.data = snap; patchHabitsUI(snap); }
+        toast(`Delete failed: ${err.message}`);
+      });
     });
     $("hm-delete-btn")?.addEventListener("click", () => {
       if (!editingHabitId) return;
@@ -2187,45 +2480,122 @@
         log_category: hmRedirectEnabled ? ($("hm-log-cat")?.value || "gym") : "none",
         target_label: recurrence === "daily" ? "Daily" : recurrenceLabel(recurrence),
       };
-      let d;
-      if (editingHabitId) {
-        d = await api(`/api/habits/${editingHabitId}?date=${encodeURIComponent(state.date)}`, {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        });
+      const snap = cloneData(state.data);
+      const editId = editingHabitId ? Number(editingHabitId) : null;
+      $("habit-modal").classList.remove("open");
+
+      if (editId) {
+        const h = (state.data?.habits || []).find((x) => Number(x.id) === editId);
+        if (h) {
+          Object.assign(h, payload, {
+            difficulty_tier: tiers.length ? Math.min(payload.difficulty_tier, tiers.length) : payload.difficulty_tier,
+            current_tier_label: tiers[Math.max(0, (payload.difficulty_tier || 1) - 1)] || payload.title,
+          });
+          patchHabitsUI(state.data);
+        }
         toast("Routine updated ✓");
+        (async () => {
+          const realId = await resolveRealId(editId);
+          if (!(realId > 0)) return;
+          await api(`/api/habits/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchHabitsUI(snap); }
+          toast(`Update failed: ${err.message}`);
+        });
       } else {
-        d = await api(`/api/habits?date=${encodeURIComponent(state.date)}`, {
+        const tempId = -Date.now();
+        const optHabit = {
+          id: tempId,
+          ...payload,
+          icon: "check",
+          color: "sage",
+          sort_order: 999,
+          completed: false,
+          log_mode: "",
+          streak: 0,
+          best_streak: 0,
+          current_tier_label: tiers[Math.max(0, (payload.difficulty_tier || 1) - 1)] || payload.title,
+          level_up_eligible: false,
+          scheduled_today: habitAppliesToday(recurrence, state.date),
+          percentile_label: "",
+        };
+        if (state.data) {
+          state.data.habits = [...(state.data.habits || []), optHabit];
+          patchHabitsUI(state.data);
+        }
+        toast("Routine created ✓");
+        const p = api(`/api/habits?date=${encodeURIComponent(state.date)}&lite=1`, {
           method: "POST",
           body: JSON.stringify(payload),
+        }).then((res) => {
+          const realId = Number(res.id || 0);
+          const item = (state.data?.habits || []).find((x) => Number(x.id) === tempId);
+          if (item && realId > 0) {
+            item.id = realId;
+            patchHabitsUI(state.data);
+          }
+          return realId;
+        }).catch((err) => {
+          if (snap) { state.data = snap; patchHabitsUI(snap); }
+          toast(`Save failed: ${err.message}`);
+          return 0;
         });
-        toast("Routine created ✓");
+        pendingCreates.set(tempId, p);
       }
-      $("habit-modal").classList.remove("open");
-      state.data = d;
-      renderAll(d);
     });
 
     $("task-modal-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/tasks", {
-        method: "POST",
-        body: JSON.stringify({
-          date: $("tm-date").value || state.date,
-          title: $("tm-title").value.trim(),
-          scheduled_time: $("tm-time").value || "",
-          duration_min: Number($("tm-dur").value || 45),
-          category: $("tm-cat").value,
-          importance: Number($("tm-imp")?.value || 5),
-          deadline_date: $("tm-deadline")?.value || "",
-          progress_pct: Number($("tm-prog")?.value || 0),
-        }),
-      });
+      const tDate = $("tm-date").value || state.date;
+      const prog = Number($("tm-prog")?.value || 0);
+      const body = {
+        date: tDate,
+        title: $("tm-title").value.trim(),
+        scheduled_time: $("tm-time").value || "",
+        duration_min: Number($("tm-dur").value || 45),
+        category: $("tm-cat").value,
+        importance: Number($("tm-imp")?.value || 5),
+        deadline_date: $("tm-deadline")?.value || "",
+        progress_pct: prog,
+      };
       $("tm-title").value = "";
       $("task-modal").classList.remove("open");
-      state.data = d;
-      renderAll(d);
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      const optTask = computeTaskUrgencyLocal(
+        { id: tempId, ...body, sort_order: 999, completed: prog >= 100 },
+        state.date
+      );
+      if (state.data && tDate === state.date) {
+        state.data.tasks = [...(state.data.tasks || []), optTask];
+        syncTaskIntoRadar(state.data, optTask);
+        patchTasksUI(state.data);
+      } else if (state.data) {
+        syncTaskIntoRadar(state.data, optTask);
+        renderEmergencyRadar(state.data);
+      }
       toast("Task scheduled");
+      const p = api("/api/tasks?lite=1", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }).then((res) => {
+        const realId = Number(res.id || 0);
+        const item = (state.data?.tasks || []).find((x) => Number(x.id) === tempId);
+        if (item && realId > 0) {
+          item.id = realId;
+          syncTaskIntoRadar(state.data, item);
+          patchTasksUI(state.data);
+        }
+        return realId;
+      }).catch((err) => {
+        if (snap) { state.data = snap; patchTasksUI(snap); }
+        toast(`Task save failed: ${err.message}`);
+        return 0;
+      });
+      pendingCreates.set(tempId, p);
     });
 
     // Dashboard Coach Trigger + 3 Quick-Action Pills
@@ -2287,20 +2657,34 @@
 
     $("ql-study-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/study", {
-        method: "POST",
-        body: JSON.stringify({
-          date: state.date,
-          subject: $("ql-st-subj").value.trim(),
-          duration_min: Number($("ql-st-dur").value || 45),
-          focus_rating: Number($("ql-st-focus").value || 8),
-          notes: $("ql-st-notes").value.trim(),
-        }),
-      });
+      const body = {
+        date: state.date,
+        subject: $("ql-st-subj").value.trim(),
+        duration_min: Number($("ql-st-dur").value || 45),
+        focus_rating: Number($("ql-st-focus").value || 8),
+        notes: $("ql-st-notes").value.trim(),
+      };
       $("ql-st-subj").value = ""; $("ql-st-notes").value = "";
       $("quicklog-modal").classList.remove("open");
-      state.data = d; renderAll(d);
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.study_logs = [{ id: tempId, ...body }, ...(state.data.study_logs || [])];
+        patchStudyPracticeUI(state.data, false);
+      }
       toast("Study session logged ✓");
+      const p = api("/api/study?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.study_logs || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchStudyPracticeUI(state.data, false); }
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, false); }
+          toast(`Study save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     $("ql-practice-form")?.addEventListener("submit", async (e) => {
@@ -2308,21 +2692,36 @@
       const opt = $("ql-pr-select").selectedOptions?.[0];
       const skill = $("ql-pr-select").value;
       const unit = opt?.dataset?.unit || "score";
-      const res = await api("/api/practice/logs", {
-        method: "POST",
-        body: JSON.stringify({
-          date: state.date,
-          skill_name: skill,
-          duration_min: Number($("ql-pr-dur").value || 30),
-          metric_value: Number($("ql-pr-val").value || 0),
-          metric_unit: unit,
-          notes: $("ql-pr-notes").value.trim(),
-        }),
-      });
+      const body = {
+        date: state.date,
+        skill_name: skill,
+        duration_min: Number($("ql-pr-dur").value || 30),
+        metric_value: Number($("ql-pr-val").value || 0),
+        metric_unit: unit,
+        notes: $("ql-pr-notes").value.trim(),
+      };
       $("ql-pr-val").value = ""; $("ql-pr-notes").value = "";
       $("quicklog-modal").classList.remove("open");
-      if (res.today) { state.data = res.today; renderAll(res.today); }
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.practice_logs = [{ id: tempId, ...body }, ...(state.data.practice_logs || [])];
+        patchStudyPracticeUI(state.data, false);
+      }
       toast(`${skill} practice logged ✓`);
+      const p = api("/api/practice/logs?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.practice_logs || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) item.id = res.id;
+          if ($("pr-select")?.value === skill) loadPracticeProgression(skill);
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, false); }
+          toast(`Practice save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     // Study & Practice Progression Page Forms
@@ -2333,20 +2732,35 @@
       const opt = $("pr-select").selectedOptions?.[0];
       const skill = $("pr-select").value;
       const unit = opt?.dataset?.unit || "score";
-      const res = await api("/api/practice/logs", {
-        method: "POST",
-        body: JSON.stringify({
-          date: state.date,
-          skill_name: skill,
-          duration_min: Number($("pr-dur").value || 30),
-          metric_value: Number($("pr-val").value || 0),
-          metric_unit: unit,
-          notes: $("pr-notes").value.trim(),
-        }),
-      });
+      const body = {
+        date: state.date,
+        skill_name: skill,
+        duration_min: Number($("pr-dur").value || 30),
+        metric_value: Number($("pr-val").value || 0),
+        metric_unit: unit,
+        notes: $("pr-notes").value.trim(),
+      };
       $("pr-val").value = ""; $("pr-notes").value = "";
-      if (res.today) { state.data = res.today; renderAll(res.today); }
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.practice_logs = [{ id: tempId, ...body }, ...(state.data.practice_logs || [])];
+        patchStudyPracticeUI(state.data, false);
+      }
       toast(`${skill} logged ✓`);
+      const p = api("/api/practice/logs?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.practice_logs || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) item.id = res.id;
+          loadPracticeProgression(skill);
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, false); }
+          toast(`Practice save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     $("pr-new-skill-form")?.addEventListener("submit", async (e) => {
@@ -2358,7 +2772,7 @@
         body: JSON.stringify({ name, metric_unit: unit }),
       });
       $("pr-skill-name").value = "";
-      if (res.today) { state.data = res.today; renderAll(res.today); }
+      if (res.today) { state.data = res.today; patchStudyPracticeUI(res.today, true); }
       if ($("pr-select")) $("pr-select").value = name;
       loadPracticeProgression(name);
       toast(`Added skill: ${name}`);
@@ -2366,52 +2780,109 @@
 
     $("study-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/study", {
-        method: "POST",
-        body: JSON.stringify({
-          date: state.date,
-          subject: $("st-subj").value.trim(),
-          duration_min: Number($("st-dur").value || 45),
-          focus_rating: Number($("st-focus").value || 8),
-          notes: $("st-notes").value.trim(),
-        }),
-      });
+      const body = {
+        date: state.date,
+        subject: $("st-subj").value.trim(),
+        duration_min: Number($("st-dur").value || 45),
+        focus_rating: Number($("st-focus").value || 8),
+        notes: $("st-notes").value.trim(),
+      };
       $("st-subj").value = ""; $("st-notes").value = "";
-      state.data = d; renderAll(d);
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.study_logs = [{ id: tempId, ...body }, ...(state.data.study_logs || [])];
+        patchStudyPracticeUI(state.data, false);
+      }
       toast("Study session saved ✓");
+      const p = api("/api/study?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.study_logs || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchStudyPracticeUI(state.data, false); }
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, false); }
+          toast(`Study save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     document.addEventListener("click", async (e) => {
       const wb = e.target.closest("[data-water]");
       if (wb) {
         const ml = Number(wb.dataset.water);
-        const d = await api("/api/water", { method: "POST", body: JSON.stringify({ date: state.date, amount_ml: ml }) });
-        state.data = d;
-        renderAll(d);
+        const snap = cloneData(state.data);
+        const tempId = -Date.now();
+        if (state.data) {
+          state.data.water = [{ id: tempId, date: state.date, amount_ml: ml }, ...(state.data.water || [])];
+          patchHealthUI(state.data, false);
+        }
         toast(`+${ml} ml water`);
+        api("/api/water?lite=1", { method: "POST", body: JSON.stringify({ date: state.date, amount_ml: ml }) })
+          .then((res) => {
+            const item = (state.data?.water || []).find((x) => Number(x.id) === tempId);
+            if (item && res.id) item.id = res.id;
+          })
+          .catch((err) => {
+            if (snap) { state.data = snap; patchHealthUI(snap, false); }
+            toast(`Water save failed: ${err.message}`);
+          });
       }
     });
 
     $("ql-meal-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/nutrition", {
-        method: "POST",
-        body: JSON.stringify({ date: state.date, name: $("ql-meal-name").value.trim(), calories: Number($("ql-meal-cal").value), meal: "lunch" }),
-      });
+      const body = { date: state.date, name: $("ql-meal-name").value.trim(), calories: Number($("ql-meal-cal").value), protein_g: 0, carbs_g: 0, fat_g: 0, meal: "lunch" };
       $("ql-meal-name").value = ""; $("ql-meal-cal").value = "";
       $("quicklog-modal").classList.remove("open");
-      state.data = d; renderAll(d); toast("Meal logged");
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.nutrition = [{ id: tempId, ...body }, ...(state.data.nutrition || [])];
+        patchHealthUI(state.data, false);
+      }
+      toast("Meal logged");
+      const p = api("/api/nutrition?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.nutrition || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchHealthUI(state.data, false); }
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Meal save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     $("ql-wo-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/workouts", {
-        method: "POST",
-        body: JSON.stringify({ date: state.date, exercise: $("ql-wo-ex").value.trim(), sets: Number($("ql-wo-sets").value), reps: Number($("ql-wo-reps").value), weight_kg: Number($("ql-wo-kg").value) }),
-      });
+      const body = { date: state.date, exercise: $("ql-wo-ex").value.trim(), sets: Number($("ql-wo-sets").value), reps: Number($("ql-wo-reps").value), weight_kg: Number($("ql-wo-kg").value) };
       $("ql-wo-ex").value = "";
       $("quicklog-modal").classList.remove("open");
-      state.data = d; renderAll(d); toast("Workout logged");
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.workouts = [{ id: tempId, ...body }, ...(state.data.workouts || [])];
+        patchHealthUI(state.data, false);
+      }
+      toast("Workout logged");
+      const p = api("/api/workouts?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.workouts || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchHealthUI(state.data, false); }
+          loadProgression(body.exercise);
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Workout save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     $("hd-advice-btn").addEventListener("click", async () => {
@@ -2452,10 +2923,28 @@
 
     $("goals-grid").addEventListener("click", async (e) => {
       const s = e.target.closest("[data-step-toggle]");
-      if (s) {
-        const d = await api(`/api/goal-steps/${s.dataset.stepToggle}?date=${encodeURIComponent(state.date)}`, { method: "PATCH", body: JSON.stringify({ completed: s.dataset.done !== "1" }) });
-        state.data = d; renderAll(d);
+      if (!s) return;
+      const sid = Number(s.dataset.stepToggle);
+      const nextDone = s.dataset.done !== "1";
+      const snap = cloneData(state.data);
+      for (const g of state.data?.goals || []) {
+        const st = (g.steps || []).find((x) => Number(x.id) === sid);
+        if (st) {
+          st.completed = nextDone;
+          const total = (g.steps || []).length;
+          const doneCnt = (g.steps || []).filter((x) => x.completed).length;
+          g.progress_pct = total ? Math.round((doneCnt / total) * 100) : 0;
+          break;
+        }
       }
+      if (state.data) patchGoalsUI(state.data);
+      api(`/api/goal-steps/${sid}?date=${encodeURIComponent(state.date)}&lite=1`, {
+        method: "PATCH",
+        body: JSON.stringify({ completed: nextDone }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; patchGoalsUI(snap); }
+        toast(err.message);
+      });
     });
 
     // More: Health & PPL Bulk Split Editor
@@ -2527,77 +3016,134 @@
 
     $("workout-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const d = await api("/api/workouts", { method: "POST", body: JSON.stringify({ date: state.date, exercise: $("wo-ex").value.trim(), sets: Number($("wo-sets").value), reps: Number($("wo-reps").value), weight_kg: Number($("wo-kg").value) }) });
-      $("wo-ex").value = ""; state.data = d; renderAll(d); toast("Set logged");
+      const body = { date: state.date, exercise: $("wo-ex").value.trim(), sets: Number($("wo-sets").value), reps: Number($("wo-reps").value), weight_kg: Number($("wo-kg").value) };
+      $("wo-ex").value = "";
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.workouts = [{ id: tempId, ...body }, ...(state.data.workouts || [])];
+        patchHealthUI(state.data, false);
+      }
+      toast("Set logged");
+      const p = api("/api/workouts?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.workouts || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchHealthUI(state.data, false); }
+          loadProgression(body.exercise);
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Workout save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     $("nutrition-form").addEventListener("submit", async (e) => {
       e.preventDefault();
-      $("nut-save-btn").disabled = true;
-      try {
-        const d = await api("/api/nutrition", {
-          method: "POST",
-          body: JSON.stringify({
-            date: state.date,
-            name: $("nut-name").value.trim(),
-            protein_g: Number($("nut-p").value || 0),
-            carbs_g: Number($("nut-c").value || 0),
-            fat_g: Number($("nut-f").value || 0),
-            calories: Number($("nut-cal").value || 0),
-            meal: "lunch",
-          }),
-        });
-        ["nut-name", "nut-p", "nut-c", "nut-f", "nut-cal"].forEach((id) => ($(id).value = ""));
-        state.data = d;
-        renderAll(d);
-        toast("Food & macros saved ✓");
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        $("nut-save-btn").disabled = false;
+      const body = {
+        date: state.date,
+        name: $("nut-name").value.trim(),
+        protein_g: Number($("nut-p").value || 0),
+        carbs_g: Number($("nut-c").value || 0),
+        fat_g: Number($("nut-f").value || 0),
+        calories: Number($("nut-cal").value || 0),
+        meal: "lunch",
+      };
+      ["nut-name", "nut-p", "nut-c", "nut-f", "nut-cal"].forEach((id) => ($(id).value = ""));
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      if (state.data) {
+        state.data.nutrition = [{ id: tempId, ...body }, ...(state.data.nutrition || [])];
+        patchHealthUI(state.data, false);
       }
+      toast("Food & macros saved ✓");
+      const p = api("/api/nutrition?lite=1", { method: "POST", body: JSON.stringify(body) })
+        .then((res) => {
+          const item = (state.data?.nutrition || []).find((x) => Number(x.id) === tempId);
+          if (item && res.id) { item.id = res.id; patchHealthUI(state.data, false); }
+          return Number(res.id || 0);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Nutrition save failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
 
     document.addEventListener("click", async (e) => {
       const wd = e.target.closest("[data-wo-del]");
-      if (wd) { const d = await api(`/api/workouts/${wd.dataset.woDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" }); state.data = d; renderAll(d); return; }
+      if (wd) {
+        const rawId = Number(wd.dataset.woDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.workouts = (state.data.workouts || []).filter((x) => Number(x.id) !== rawId);
+          patchHealthUI(state.data, false);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/workouts/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Delete failed: ${err.message}`);
+        });
+        return;
+      }
       const nd = e.target.closest("[data-nut-del]");
-      if (nd) { const d = await api(`/api/nutrition/${nd.dataset.nutDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" }); state.data = d; renderAll(d); }
+      if (nd) {
+        const rawId = Number(nd.dataset.nutDel);
+        const snap = cloneData(state.data);
+        if (state.data) {
+          state.data.nutrition = (state.data.nutrition || []).filter((x) => Number(x.id) !== rawId);
+          patchHealthUI(state.data, false);
+        }
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/nutrition/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Delete failed: ${err.message}`);
+        });
+      }
     });
 
     // More: Wellbeing
     ["ci-mood", "ci-energy", "ci-sleep-h", "ci-sleep-q"].forEach((id) => $(id).addEventListener("input", updateCheckinLabels));
     document.querySelectorAll("[data-mood]").forEach((b) => b.addEventListener("click", () => { $("ci-mood").value = b.dataset.mood; updateCheckinLabels(); }));
     $("save-ci-btn").addEventListener("click", async () => {
-      $("save-ci-btn").disabled = true;
-      $("save-ci-btn").textContent = "Saving…";
-      try {
-        const d = await api("/api/checkin", {
-          method: "PUT",
-          body: JSON.stringify({
-            date: state.date,
-            mood: Number($("ci-mood").value),
-            energy: Number($("ci-energy").value),
-            sleep_hours: Number($("ci-sleep-h").value),
-            sleep_quality: Number($("ci-sleep-q").value),
-            journal: $("ci-journal").value.trim(),
-          }),
-        });
-        state.data = d;
-        renderAll(d);
-        $("ci-status").textContent = `Saved for ${state.date} ✓`;
-        const badge = $("ci-saved-msg");
-        if (badge) {
-          badge.style.display = "inline-flex";
-          setTimeout(() => (badge.style.display = "none"), 3500);
-        }
-        toast("Mood, sleep & journal saved ✓");
-      } catch (err) {
-        toast(err.message);
-      } finally {
-        $("save-ci-btn").disabled = false;
-        $("save-ci-btn").textContent = "Save";
+      const payload = {
+        date: state.date,
+        mood: Number($("ci-mood").value),
+        energy: Number($("ci-energy").value),
+        sleep_hours: Number($("ci-sleep-h").value),
+        sleep_quality: Number($("ci-sleep-q").value),
+        journal: $("ci-journal").value.trim(),
+      };
+      const snap = cloneData(state.data);
+      if (state.data) {
+        state.data.checkin = { ...(state.data.checkin || {}), ...payload };
+        const hist = (state.data.checkin_history || []).filter((x) => x.date !== state.date);
+        state.data.checkin_history = [{ ...payload }, ...hist].slice(0, 20);
+        const tr = (state.data.wellbeing_trend || []).find((x) => x.date === state.date);
+        if (tr) { tr.mood = payload.mood; tr.energy = payload.energy; tr.sleep_hours = payload.sleep_hours; tr.sleep_quality = payload.sleep_quality; }
+        patchWellbeingUI(state.data);
       }
+      $("ci-status").textContent = `Saved for ${state.date} ✓`;
+      const badge = $("ci-saved-msg");
+      if (badge) {
+        badge.style.display = "inline-flex";
+        setTimeout(() => (badge.style.display = "none"), 3500);
+      }
+      toast("Mood, sleep & journal saved ✓");
+      api("/api/checkin?lite=1", { method: "PUT", body: JSON.stringify(payload) })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchWellbeingUI(snap); }
+          toast(`Check-in save failed: ${err.message}`);
+        });
     });
 
     // More: Copilot
@@ -2619,8 +3165,28 @@
     $("copilot-results").addEventListener("click", async (e) => {
       const ct = e.target.closest("[data-convert-task]");
       if (ct) {
-        const d = await api("/api/tasks", { method: "POST", body: JSON.stringify({ date: state.date, title: ct.dataset.convertTask, duration_min: 30, category: "focus" }) });
-        state.data = d; renderAll(d); toast("Added to Day Plan");
+        const body = { date: state.date, title: ct.dataset.convertTask, scheduled_time: "", duration_min: 30, category: "focus", importance: 5, deadline_date: state.date, progress_pct: 0 };
+        const snap = cloneData(state.data);
+        const tempId = -Date.now();
+        const optTask = computeTaskUrgencyLocal({ id: tempId, ...body, sort_order: 999, completed: false }, state.date);
+        if (state.data) {
+          state.data.tasks = [...(state.data.tasks || []), optTask];
+          syncTaskIntoRadar(state.data, optTask);
+          patchTasksUI(state.data);
+        }
+        toast("Added to Day Plan");
+        const p = api("/api/tasks?lite=1", { method: "POST", body: JSON.stringify(body) })
+          .then((res) => {
+            const item = (state.data?.tasks || []).find((x) => Number(x.id) === tempId);
+            if (item && res.id) { item.id = res.id; syncTaskIntoRadar(state.data, item); patchTasksUI(state.data); }
+            return Number(res.id || 0);
+          })
+          .catch((err) => {
+            if (snap) { state.data = snap; patchTasksUI(snap); }
+            toast(err.message);
+            return 0;
+          });
+        pendingCreates.set(tempId, p);
         return;
       }
       const nd = e.target.closest("[data-note-del]");
