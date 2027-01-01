@@ -1291,12 +1291,14 @@ def ms_graph_oauth_start(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Please enter and save your Azure Client ID first.")
     redirect_uri = _resolve_oauth_redirect_uri(request)
     state = _make_oauth_state(redirect_uri)
+    extra_scopes = MS_GRAPH_SCOPES if isinstance(MS_GRAPH_SCOPES, (list, tuple)) else str(MS_GRAPH_SCOPES).split()
+    scope_str = " ".join(dict.fromkeys(["openid", "profile", "offline_access", *extra_scopes]))
     params = urllib.parse.urlencode({
         "client_id": client_id,
         "response_type": "code",
         "redirect_uri": redirect_uri,
         "response_mode": "query",
-        "scope": MS_GRAPH_SCOPES,
+        "scope": scope_str,
         "state": state,
         "prompt": "select_account",
     })
@@ -2137,6 +2139,19 @@ def download_final_release_zip() -> FileResponse:
         zip_path,
         media_type="application/zip",
         filename="jarvis-final-release.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/coach.py")
+def download_coach_py() -> FileResponse:
+    coach_path = BASE_DIR / "coach.py"
+    if not coach_path.exists():
+        raise HTTPException(status_code=404, detail="coach.py not found")
+    return FileResponse(
+        coach_path,
+        media_type="text/x-python",
+        filename="coach.py",
         headers={"Cache-Control": "no-store"},
     )
 

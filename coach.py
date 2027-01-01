@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 JARVIS_BIN = shutil.which("jarvis") or str(Path.home() / ".local" / "bin" / "jarvis")
 OPENJARVIS_CONFIG = Path.home() / ".openjarvis" / "config.toml"
+MS_GRAPH_SCOPES = ["User.Read", "Mail.Read", "Mail.Send"]
 
 
 def _get_openrouter_api_key() -> str:
@@ -109,6 +110,13 @@ def _build_prompt(user_message: str, date_str: str, snapshot: dict[str, Any]) ->
         ]
     elif lapsed:
         ctx["paused_14d"] = [f"{x['target_name']}({x['days_lapsed']}d)" for x in lapsed]
+    comp = snapshot.get("latest_companion")
+    if isinstance(comp, dict) and (comp.get("page_text") or comp.get("title")):
+        ctx["shared_page"] = {
+            "title": (comp.get("title") or "")[:120],
+            "url": (comp.get("url") or "")[:240],
+            "excerpt": (comp.get("page_text") or "")[:1400],
+        }
 
     return f"""You are LifeRebuild AI Coach. {_hkt_now_banner()}
 Reply concisely in the SAME language as the user (EN or 繁體中文).
@@ -563,7 +571,9 @@ def _fetch_active_free_models(headers: dict[str, str], timeout: float = 5.0) -> 
 
     def _priority(mid: str) -> tuple[int, str]:
         low = mid.lower()
-        if "lightning" in low or "gemma-4-26b" in low or "lfm" in low or "30b" in low:
+        if "1.7b" in low or "lfm" in low:
+            return (3, mid)
+        if any(k in low for k in ("qwen", "gemma-4-26b", "nemotron-3.5", "mistral", "deepseek", "llama")):
             return (0, mid)
         if "ultra" in low or "550b" in low or "reasoning" in low:
             return (2, mid)
@@ -694,7 +704,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
             return res
 
     # Primary failed or returned null content -> dynamically fetch active :free models from OpenRouter
-    for fallback_model in _fetch_active_free_models(headers)[:4]:
+    for fallback_model in _fetch_active_free_models(headers)[:6]:
         res = _try_model(fallback_model)
         if res:
             return res
@@ -703,6 +713,9 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
 
 
 def _run_jarvis(prompt: str, timeout: int = 15) -> str:
+    if _get_openrouter_api_key():
+        return _run_openrouter_http(prompt, timeout=timeout)
+
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
     env["NO_COLOR"] = "1"
@@ -949,7 +962,6 @@ Output strict JSON only."""
 def _fetch_url_text(url: str) -> tuple[str, str]:
     """Fetch a public HTTP(S) page and extract readable title + body text."""
     from html.parser import HTMLParser
-    import httpx
 
     if not url.startswith(("http://", "https://")):
         raise ValueError("URL must start with http:// or https://")
@@ -986,10 +998,18 @@ def _fetch_url_text(url: str) -> tuple[str, str]:
                 if cleaned:
                     self.text_parts.append(cleaned + " ")
 
-    with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": "LifeRebuild-Copilot/1.0"}) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        raw_html = resp.text[:250_000]
+    raw_html = ""
+    try:
+        import httpx  # type: ignore
+        with httpx.Client(follow_redirects=True, timeout=15.0, headers={"User-Agent": "LifeRebuild-Copilot/1.0"}) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            raw_html = resp.text[:250_000]
+    except ImportError:
+        import urllib.request
+        req = urllib.request.Request(url, headers={"User-Agent": "LifeRebuild-Copilot/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw_html = r.read(250_000).decode("utf-8", errors="replace")
 
     parser = _TextExtractor()
     parser.feed(raw_html)
@@ -1687,16 +1707,20 @@ def _refresh_ms_graph_token(raw_cfg: dict[str, str]) -> str | None:
 
     refresh = (raw_cfg.get("ms_graph_refresh_token") or "").strip()
     client_id = (raw_cfg.get("ms_graph_client_id") or "").strip()
+    client_secret = (raw_cfg.get("ms_graph_client_secret") or "").strip()
     tenant = (raw_cfg.get("ms_graph_tenant_id") or "common").strip() or "common"
     if not refresh or not client_id:
         return None
     url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
-    body = urllib.parse.urlencode({
+    form_data: dict[str, str] = {
         "client_id": client_id,
         "grant_type": "refresh_token",
         "refresh_token": refresh,
-        "scope": "https://graph.microsoft.com/Mail.Read offline_access",
-    }).encode("utf-8")
+        "scope": "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send offline_access",
+    }
+    if client_secret:
+        form_data["client_secret"] = client_secret
+    body = urllib.parse.urlencode(form_data).encode("utf-8")
     req = urllib.request.Request(url, data=body, method="POST")
     with urllib.request.urlopen(req, timeout=15) as resp:
         tok = json.loads(resp.read().decode("utf-8"))
@@ -1861,6 +1885,462 @@ def run_email_sentinel_cycle() -> dict[str, Any]:
         conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
         conn.execute("INSERT INTO settings (key, value) VALUES ('sentinel_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (status_msg,))
     return {"ok": True, "checked": checked, "alerts_created": created, "status": status_msg}
+
+
+# ---- Microsoft Graph OAuth2 Exchange & Approved Email Sender ----
+
+
+def exchange_ms_graph_oauth_code(
+    code: str,
+    redirect_uri: str,
+    code_verifier: str = "",
+) -> dict[str, Any]:
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    from db import get_sentinel_config_raw
+
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+
+    client_id = (raw_cfg.get("ms_graph_client_id") or "").strip()
+    client_secret = (raw_cfg.get("ms_graph_client_secret") or "").strip()
+    tenant = (raw_cfg.get("ms_graph_tenant_id") or "common").strip() or "common"
+    if not client_id:
+        raise RuntimeError("MS Graph Client ID is not configured.")
+
+    token_url = f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    form_data: dict[str, str] = {
+        "client_id": client_id,
+        "grant_type": "authorization_code",
+        "code": (code or "").strip(),
+        "redirect_uri": (redirect_uri or "").strip(),
+        "scope": "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send offline_access",
+    }
+    if client_secret:
+        form_data["client_secret"] = client_secret
+    if code_verifier:
+        form_data["code_verifier"] = code_verifier
+
+    req = urllib.request.Request(
+        token_url,
+        data=urllib.parse.urlencode(form_data).encode("utf-8"),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            tok = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Microsoft OAuth HTTP {exc.code}: {err_body[:260]}") from exc
+
+    access_token = str(tok.get("access_token") or "").strip()
+    refresh_token = str(tok.get("refresh_token") or "").strip()
+    if not access_token:
+        raise RuntimeError("Microsoft OAuth did not return an access_token.")
+
+    user_email = ""
+    user_name = ""
+    try:
+        me_req = urllib.request.Request(
+            "https://graph.microsoft.com/v1.0/me?$select=displayName,mail,userPrincipalName",
+            headers={"Authorization": f"Bearer {access_token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(me_req, timeout=10) as me_resp:
+            me_data = json.loads(me_resp.read().decode("utf-8"))
+            user_name = str(me_data.get("displayName") or "").strip()
+            user_email = str(me_data.get("mail") or me_data.get("userPrincipalName") or "").strip()
+    except Exception:
+        pass
+
+    with get_conn() as conn:
+        for k, v in (
+            ("ms_graph_access_token", access_token),
+            ("ms_graph_refresh_token", refresh_token),
+            ("ms_graph_user_email", user_email),
+            ("ms_graph_user_name", user_name),
+        ):
+            if v or k in ("ms_graph_user_email", "ms_graph_user_name"):
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (k, v),
+                )
+    return {"ok": True, "user_email": user_email, "user_name": user_name}
+
+
+def send_ms_graph_email(to_addr: str, subject: str, body_text: str) -> dict[str, Any]:
+    """Send an explicitly approved email via Microsoft Graph /v1.0/me/sendMail."""
+    import urllib.error
+    import urllib.request
+    from db import get_sentinel_config_raw
+
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+
+    token = (raw_cfg.get("ms_graph_access_token") or "").strip()
+    if not token:
+        token = _refresh_ms_graph_token(raw_cfg) or ""
+    if not token:
+        raise RuntimeError("Microsoft Graph is not connected. Authorize OAuth2 or paste a Mail.Send token first.")
+
+    raw_recipients = [x.strip() for x in re.split(r"[,;\n]+", to_addr or "") if x.strip()]
+    if not raw_recipients:
+        raise ValueError("Recipient email address (To) is required.")
+
+    payload = {
+        "message": {
+            "subject": (subject or "").strip() or "(No Subject)",
+            "body": {"contentType": "Text", "content": (body_text or "").strip()},
+            "toRecipients": [{"emailAddress": {"address": addr}} for addr in raw_recipients],
+        },
+        "saveToSentItems": True,
+    }
+    url = "https://graph.microsoft.com/v1.0/me/sendMail"
+    encoded = json.dumps(payload).encode("utf-8")
+
+    for attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=encoded,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                _ = resp.read()
+            return {"ok": True, "to": raw_recipients, "subject": payload["message"]["subject"]}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                refreshed = _refresh_ms_graph_token(raw_cfg)
+                if refreshed:
+                    token = refreshed
+                    continue
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"MS Graph sendMail HTTP {exc.code}: {err_body[:240]}") from exc
+    raise RuntimeError("MS Graph sendMail failed.")
+
+
+# ---- AI Grammar, Tone & Vocabulary Polisher ----
+
+_EMAIL_TONE_SPECS = {
+    "formal_academic": "Formal Academic (Professor / School): respectful academic etiquette, clear structure, precise scholarly vocabulary, polite closing.",
+    "professional": "Professional Business: crisp, executive, courteous, action-oriented business register.",
+    "professional_business": "Professional Business: crisp, executive, courteous, action-oriented business register.",
+    "semi_formal": "Polite Semi-Formal: warm, respectful, natural everyday courtesy suitable for classmates, TAs, or coordinators.",
+    "polite_semiformal": "Polite Semi-Formal: warm, respectful, natural everyday courtesy suitable for classmates, TAs, or coordinators.",
+    "casual": "Casual & Friendly: relaxed, natural, concise, and warm without stiffness.",
+    "concise_friendly": "Concise & Friendly: brief, approachable, clear and positive without fluff.",
+}
+
+
+def polish_email_with_openjarvis(
+    context: str = "",
+    draft: str = "",
+    tone: str = "formal_academic",
+    recipient: str = "",
+    subject: str = "",
+    style_profile: str = "",
+    sample_replies: str = "",
+) -> dict[str, Any]:
+    from db import get_sentinel_config_raw
+
+    clean_draft = (draft or "").strip()
+    clean_ctx = (context or "").strip()
+    if not clean_draft and not clean_ctx:
+        raise ValueError("Please type a rough draft or paste incoming email context to polish.")
+
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+    saved_style = (style_profile or raw_cfg.get("personal_writing_style") or "").strip()
+    saved_samples = (sample_replies or raw_cfg.get("personal_sample_replies") or "").strip()
+
+    tone_key = tone if tone in _EMAIL_TONE_SPECS else "formal_academic"
+    tone_desc = _EMAIL_TONE_SPECS[tone_key]
+    style_block = ""
+    if saved_style or saved_samples:
+        style_block = f"""
+User's Personal Writing Style & Voice Profile (MATCH THIS VOICE closely while respecting the target formality):
+- Preferred Style: {saved_style[:800] or 'N/A'}
+- User's Sample Replies for Voice Matching:
+\"\"\"{saved_samples[:1600]}\"\"\"
+"""
+
+    prompt = f"""You are Jarvis AI Grammar, Tone & Vocabulary Polisher.
+{_hkt_now_banner()}
+Target Formality / Tone: {tone_desc}
+{style_block}Recipient (optional): {(recipient or '').strip()[:120]}
+Current Subject (optional): {(subject or '').strip()[:160]}
+Incoming Email / Context (optional):
+\"\"\"{clean_ctx[:3000]}\"\"\"
+
+User Rough Draft:
+\"\"\"{clean_draft[:3000]}\"\"\"
+
+Task:
+1. Fix all grammar, punctuation, and awkward phrasing.
+2. Upgrade vocabulary naturally to fit the Target Formality AND the user's personal writing style/voice if provided (do not fabricate facts not present in draft/context).
+3. Rewrite the complete email/message cleanly (matching the language of the draft — English if drafting in English, Traditional Chinese if drafting in Chinese; if only context is given, write a helpful reply in the context's language).
+4. Provide 2 to 3 concise bullet tips (in Traditional Chinese with specific English/wording examples) explaining the key improvements made.
+
+Output ONLY strict JSON:
+{{
+  "polished_subject": "Refined subject line",
+  "polished_body": "Full rewritten email/message ready to send",
+  "tips": ["Tip 1", "Tip 2", "Tip 3"]
+}}"""
+
+    stdout = _run_jarvis(prompt, timeout=18)
+    try:
+        parsed = _extract_json(stdout)
+        tips_raw = parsed.get("tips") if isinstance(parsed.get("tips"), list) else []
+        tips = [str(t).strip() for t in tips_raw if str(t).strip()][:3]
+        polished_subject = str(parsed.get("polished_subject") or subject or "").strip()
+        polished_body = str(parsed.get("polished_body") or "").strip()
+    except Exception:
+        polished_subject = (subject or "Re: Follow-up").strip()
+        polished_body = (stdout or "").strip()
+        tips = ["已依據所選正式度與個人風格完成文法修正與語句潤飾。"]
+    if not polished_body:
+        raise RuntimeError("OpenJarvis did not return a polished body.")
+    return {
+        "tone": tone_key,
+        "polished_subject": polished_subject,
+        "polished_body": polished_body,
+        "tips": tips,
+    }
+
+
+# ---- Slide-Over Page Companion Advisor ----
+
+def advise_on_companion_capture(capture_id: int, date_str: str) -> dict[str, Any]:
+    """Combine a newly received Safari page capture with user's live LifeRebuild state to generate tailored advice."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, title, url, page_text, ai_advice, created_at FROM companion_captures WHERE id = ?",
+            (capture_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Companion capture not found.")
+        cap = dict(row)
+
+    if (cap.get("ai_advice") or "").strip():
+        return {"capture": cap, "advice": cap["ai_advice"]}
+
+    snapshot = get_today_snapshot(date_str)
+    ci = snapshot["checkin"]
+    summary = snapshot["summary"]
+    pending_tasks = [f"{t['title']} ({t['scheduled_time'] or 'unscheduled'})" for t in snapshot["tasks"] if not t["completed"]][:6]
+    habits_todo = [h["title"] for h in snapshot["habits"] if not h["completed"]][:6]
+    goals = [g["title"] for g in snapshot["goals"]][:4]
+
+    prompt = f"""You are Jarvis Slide-Over Page Companion. {_hkt_now_banner()}
+The user just shared this page from iPad Safari while looking at it. Combine the page content with their live personal state below and respond in clear, actionable Traditional Chinese (繁體中文).
+
+Live User Status ({date_str}):
+- Mood {ci['mood']}/10, Energy {ci['energy']}/10, Sleep {ci['sleep_hours']}h
+- Today Grade {summary.get('letter_grade', 'B')}, Pending Tasks: {json.dumps(pending_tasks, ensure_ascii=False)}
+- Remaining Habits: {json.dumps(habits_todo, ensure_ascii=False)}
+- Active Goals: {json.dumps(goals, ensure_ascii=False)}
+
+Shared Page:
+Title: {cap.get('title', '')}
+URL: {cap.get('url', '')}
+Content:
+\"\"\"{(cap.get('page_text') or '')[:5500]}\"\"\"
+
+Respond concisely in 3 tight sections (plain text / clean bullets, NO JSON wrapper needed):
+1. 重點摘要 (2–3 sentences)
+2. 結合你目前狀態的個人化建議 (connect to their energy, schedule, habits, or goals right now)
+3. 下一步行動 (1–2 concrete micro-actions they can take now)"""
+
+    advice = (_run_jarvis(prompt, timeout=18) or "").strip()
+    if not advice:
+        advice = "已載入頁面內容至 Jarvis 記憶中，你可以直接針對這頁內容提問！"
+
+    with get_conn() as conn:
+        conn.execute("UPDATE companion_captures SET ai_advice = ? WHERE id = ?", (advice, capture_id))
+        cap["ai_advice"] = advice
+    return {"capture": cap, "advice": advice}
+
+
+# ---- Public Website Watcher (Web Sentinel · 2h) ----
+
+def _evaluate_website_change_with_openjarvis(
+    site_name: str,
+    url: str,
+    old_excerpt: str,
+    new_text: str,
+    today_str: str,
+) -> dict[str, Any]:
+    prompt = f"""You are Jarvis Web Sentinel. {_hkt_now_banner()}
+A watched public webpage changed! Summarize what is new or updated in concise Traditional Chinese (繁體中文), and propose a short calendar task title if there is an actionable deadline or update.
+Site Name: {site_name}
+URL: {url}
+
+Previous Excerpt:
+\"\"\"{(old_excerpt or '')[:2200]}\"\"\"
+
+Current Content:
+\"\"\"{(new_text or '')[:3500]}\"\"\"
+
+Output ONLY strict JSON:
+{{
+  "summary": "2-3 sentence 繁體中文 summary of what changed on this webpage",
+  "action_title": "Short actionable task title or empty string",
+  "action_date": "YYYY-MM-DD or empty string"
+}}"""
+    try:
+        stdout = _run_jarvis(prompt, timeout=16)
+        parsed = _extract_json(stdout)
+        summary = str(parsed.get("summary") or "").strip()
+        action_title = str(parsed.get("action_title") or "").strip()[:120]
+        action_date = str(parsed.get("action_date") or "").strip()
+        if action_date and not re.match(r"^\d{4}-\d{2}-\d{2}$", action_date):
+            action_date = today_str
+        if summary:
+            return {"summary": summary, "action_title": action_title or f"查看網站更新：{site_name[:60]}", "action_date": action_date or today_str}
+    except Exception as exc:
+        logger.warning("Web watcher AI summary fallback (%s): %s", url, exc)
+    return {
+        "summary": f"偵測到「{site_name or url}」頁面內容已有更新，建議前往確認最新公告或資訊。",
+        "action_title": f"查看網站更新：{(site_name or url)[:60]}",
+        "action_date": today_str,
+    }
+
+
+def check_watched_site(site_id: int) -> dict[str, Any]:
+    import hashlib
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+    now_str = now_hkt.strftime("%Y-%m-%d %H:%M HKT")
+    today_str = now_hkt.date().isoformat()
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM watched_sites WHERE id = ?", (site_id,)).fetchone()
+        if row is None:
+            raise ValueError("Watched site not found")
+        site = dict(row)
+
+    title, body = _fetch_url_text(site["url"])
+    normalized = " ".join((body or title or "").split())
+    new_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+    site_label = (site.get("name") or "").strip() or title or site["url"]
+    old_hash = (site.get("last_hash") or "").strip()
+
+    if not old_hash:
+        status = "Baseline saved"
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE watched_sites
+                SET name = ?, last_hash = ?, last_excerpt = ?, last_checked_at = ?, last_status = ?
+                WHERE id = ?
+                """,
+                (site_label[:140], new_hash, normalized[:3500], now_str, status, site_id),
+            )
+        return {"id": site_id, "changed": False, "status": status, "summary": ""}
+
+    if new_hash == old_hash:
+        status = "No changes"
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE watched_sites SET last_checked_at = ?, last_status = ? WHERE id = ?",
+                (now_str, status, site_id),
+            )
+        return {"id": site_id, "changed": False, "status": status, "summary": site.get("last_summary") or ""}
+
+    ev = _evaluate_website_change_with_openjarvis(site_label, site["url"], site.get("last_excerpt") or "", normalized, today_str)
+    status = "Change detected!"
+    msg_id = f"webwatch-{site_id}-{new_hash[:12]}"
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE watched_sites
+            SET name = ?, last_hash = ?, last_excerpt = ?, last_summary = ?,
+                last_checked_at = ?, last_changed_at = ?, last_status = ?
+            WHERE id = ?
+            """,
+            (site_label[:140], new_hash, normalized[:3500], ev["summary"], now_str, now_str, status, site_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO email_alerts (
+                message_id, subject, sender, received_at, category, summary,
+                action_title, action_date, action_time, push_sent
+            )
+            VALUES (?, ?, ?, ?, 'website', ?, ?, ?, '09:00', 0)
+            ON CONFLICT(message_id) DO UPDATE SET
+                summary = excluded.summary,
+                action_title = excluded.action_title,
+                action_date = excluded.action_date
+            """,
+            (
+                msg_id,
+                f"Website Update: {site_label[:120]}",
+                site["url"][:140],
+                now_str,
+                ev["summary"],
+                ev["action_title"],
+                ev["action_date"],
+            ),
+        )
+        alert_row = dict(conn.execute("SELECT * FROM email_alerts WHERE message_id = ?", (msg_id,)).fetchone())
+
+    sent_cnt, _, _ = send_web_push_to_all(
+        f"[網站更新] {site_label[:90]}",
+        ev["summary"][:220],
+        url="/",
+        tag=f"webwatch-{site_id}",
+    )
+    if sent_cnt > 0:
+        with get_conn() as conn:
+            conn.execute("UPDATE email_alerts SET push_sent = 1 WHERE id = ?", (alert_row["id"],))
+
+    return {"id": site_id, "changed": True, "status": status, "summary": ev["summary"], "push_sent": sent_cnt > 0}
+
+
+def run_web_watcher_cycle() -> dict[str, Any]:
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    now_hkt = datetime.now(ZoneInfo("Asia/Hong_Kong"))
+    now_str = now_hkt.strftime("%Y-%m-%d %H:%M HKT")
+    with get_conn() as conn:
+        sites = [dict(r) for r in conn.execute("SELECT id, url FROM watched_sites WHERE enabled = 1 ORDER BY id ASC").fetchall()]
+
+    if not sites:
+        with get_conn() as conn:
+            conn.execute("INSERT INTO settings (key, value) VALUES ('watcher_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
+            conn.execute("INSERT INTO settings (key, value) VALUES ('watcher_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", ("No watched URLs",))
+        return {"ok": True, "checked": 0, "changed": 0, "status": "No watched URLs"}
+
+    checked = 0
+    changed = 0
+    errors = 0
+    for s in sites:
+        checked += 1
+        try:
+            res = check_watched_site(int(s["id"]))
+            if res.get("changed"):
+                changed += 1
+        except Exception as exc:
+            errors += 1
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE watched_sites SET last_checked_at = ?, last_status = ? WHERE id = ?",
+                    (now_str, f"Error: {str(exc)[:80]}", int(s["id"])),
+                )
+
+    status_msg = f"Checked {checked} site(s), {changed} change(s)" + (f", {errors} error(s)" if errors else "")
+    with get_conn() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES ('watcher_last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (now_str,))
+        conn.execute("INSERT INTO settings (key, value) VALUES ('watcher_last_status', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (status_msg,))
+    return {"ok": True, "checked": checked, "changed": changed, "errors": errors, "status": status_msg}
 
 
 
