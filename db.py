@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -171,25 +173,120 @@ class _PgConnWrapper:
         self._conn.close()
 
 
+_PG_POOL: Any = None
+_PG_POOL_LOCK = threading.Lock()
+_PG_CONN_LAST_USED: dict[int, float] = {}
+_PG_PING_INTERVAL = 20.0
+
+
+def _pg_dsn() -> str:
+    dsn = DATABASE_URL
+    if "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=prefer"
+    return dsn
+
+
+def _get_pg_pool() -> Any:
+    global _PG_POOL
+    if _PG_POOL is not None:
+        return _PG_POOL
+    with _PG_POOL_LOCK:
+        if _PG_POOL is None:
+            from psycopg2.pool import ThreadedConnectionPool
+
+            _PG_POOL = ThreadedConnectionPool(
+                minconn=1,
+                maxconn=8,
+                dsn=_pg_dsn(),
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+                connect_timeout=10,
+            )
+    return _PG_POOL
+
+
+def _acquire_pg_conn(pool: Any) -> Any:
+    import psycopg2
+    from psycopg2.extensions import STATUS_READY
+
+    for attempt in range(2):
+        raw = pool.getconn()
+        if getattr(raw, "closed", 0):
+            _PG_CONN_LAST_USED.pop(id(raw), None)
+            try:
+                pool.putconn(raw, close=True)
+            except Exception:
+                pass
+            continue
+        try:
+            if raw.status != STATUS_READY:
+                raw.rollback()
+        except Exception:
+            _PG_CONN_LAST_USED.pop(id(raw), None)
+            try:
+                pool.putconn(raw, close=True)
+            except Exception:
+                pass
+            continue
+        last_used = _PG_CONN_LAST_USED.get(id(raw), 0.0)
+        if attempt == 0 and (time.monotonic() - last_used) > _PG_PING_INTERVAL:
+            try:
+                cur = raw.cursor()
+                cur.execute("SELECT 1")
+                cur.close()
+                raw.rollback()
+            except (psycopg2.OperationalError, psycopg2.InterfaceError, Exception):
+                _PG_CONN_LAST_USED.pop(id(raw), None)
+                try:
+                    pool.putconn(raw, close=True)
+                except Exception:
+                    pass
+                continue
+        return raw
+    return pool.getconn()
+
+
+def _release_pg_conn(pool: Any, raw: Any, broken: bool = False) -> None:
+    is_broken = broken or bool(getattr(raw, "closed", 0))
+    if is_broken:
+        _PG_CONN_LAST_USED.pop(id(raw), None)
+    else:
+        _PG_CONN_LAST_USED[id(raw)] = time.monotonic()
+    try:
+        pool.putconn(raw, close=is_broken)
+    except Exception:
+        try:
+            raw.close()
+        except Exception:
+            pass
+
+
 @contextmanager
 def get_conn() -> Iterator[Any]:
     if USE_POSTGRES:
         import psycopg2
 
-        dsn = DATABASE_URL
-        if "sslmode=" not in dsn:
-            sep = "&" if "?" in dsn else "?"
-            dsn = f"{dsn}{sep}sslmode=prefer"
-        raw = psycopg2.connect(dsn)
+        pool = _get_pg_pool()
+        raw = _acquire_pg_conn(pool)
         wrapper = _PgConnWrapper(raw)
+        broken = False
         try:
             yield wrapper
             wrapper.commit()
-        except Exception:
-            wrapper.rollback()
+        except Exception as exc:
+            if isinstance(exc, (psycopg2.OperationalError, psycopg2.InterfaceError)) or getattr(raw, "closed", 0):
+                broken = True
+            else:
+                try:
+                    wrapper.rollback()
+                except Exception:
+                    broken = True
             raise
         finally:
-            wrapper.close()
+            _release_pg_conn(pool, raw, broken=broken)
         return
 
     conn = sqlite3.connect(str(DB_PATH), timeout=15.0)
@@ -787,35 +884,49 @@ def compute_compound_percentile(habits: list[dict[str, Any]], gym_7d_sessions: i
     }
 
 
-def detect_lapsed_items(conn: sqlite3.Connection, date_str: str, rest_mode: dict[str, Any]) -> list[dict[str, Any]]:
+def detect_lapsed_items(
+    conn: sqlite3.Connection,
+    date_str: str,
+    rest_mode: dict[str, Any],
+    habit_dates_map: dict[int, set[str]] | None = None,
+    hrows: list[Any] | None = None,
+) -> list[dict[str, Any]]:
     """Detect active habits or Gym routine with 14+ days of zero logs outside of Rest Mode."""
     if rest_mode.get("active"):
         return []
     anchor = date.fromisoformat(date_str)
     recent_cut = (anchor - timedelta(days=14)).isoformat()
 
-    # Check if any rest window touched the last 14 days
     r_end = rest_mode.get("end_date") or ""
     if r_end and r_end >= recent_cut:
         return []
 
     lapsed: list[dict[str, Any]] = []
-    # Active habits
-    hrows = conn.execute("SELECT id, title, created_at FROM habits WHERE active = 1").fetchall()
+    if hrows is None:
+        hrows = conn.execute("SELECT id, title, created_at FROM habits WHERE active = 1").fetchall()
+    recent_rows = conn.execute(
+        "SELECT habit_id, target_type FROM lapse_lessons WHERE substr(created_at, 1, 10) >= ?",
+        (recent_cut,),
+    ).fetchall()
+    recent_habit_lessons = {int(r["habit_id"]) for r in recent_rows if r["habit_id"] is not None}
+    recent_gym_lesson = any(r["target_type"] == "gym" for r in recent_rows)
+
+    if habit_dates_map is None:
+        last_map = {
+            int(r["habit_id"]): r["last_d"]
+            for r in conn.execute(
+                "SELECT habit_id, MAX(date) AS last_d FROM habit_logs WHERE completed = 1 AND date <= ? GROUP BY habit_id",
+                (date_str,),
+            ).fetchall()
+        }
+    else:
+        last_map = {hid: max(ds) for hid, ds in habit_dates_map.items() if ds}
+
     for h in hrows:
         hid = int(h["id"])
-        # Skip if user already logged a lapse reflection for this habit in past 14 days
-        recent_lesson = conn.execute(
-            "SELECT id FROM lapse_lessons WHERE habit_id = ? AND substr(created_at, 1, 10) >= ? LIMIT 1",
-            (hid, recent_cut),
-        ).fetchone()
-        if recent_lesson:
+        if hid in recent_habit_lessons:
             continue
-        last_row = conn.execute(
-            "SELECT MAX(date) AS last_d FROM habit_logs WHERE habit_id = ? AND completed = 1 AND date <= ?",
-            (hid, date_str),
-        ).fetchone()
-        last_d = (last_row["last_d"] if last_row else None) or str(h["created_at"] or date_str)[:10]
+        last_d = last_map.get(hid) or str(h["created_at"] or date_str)[:10]
         try:
             gap = (anchor - date.fromisoformat(last_d)).days
         except ValueError:
@@ -829,11 +940,6 @@ def detect_lapsed_items(conn: sqlite3.Connection, date_str: str, rest_mode: dict
                 "last_date": last_d,
             })
 
-    # Gym routine overall
-    recent_gym_lesson = conn.execute(
-        "SELECT id FROM lapse_lessons WHERE target_type = 'gym' AND substr(created_at, 1, 10) >= ? LIMIT 1",
-        (recent_cut,),
-    ).fetchone()
     if not recent_gym_lesson:
         gym_last = conn.execute("SELECT MAX(date) AS last_d FROM workouts WHERE date <= ?", (date_str,)).fetchone()
         if gym_last and gym_last["last_d"]:
@@ -851,7 +957,13 @@ def detect_lapsed_items(conn: sqlite3.Connection, date_str: str, rest_mode: dict
     return lapsed
 
 
-def detect_early_dropoffs(conn: sqlite3.Connection, date_str: str, rest_mode: dict[str, Any]) -> list[dict[str, Any]]:
+def detect_early_dropoffs(
+    conn: sqlite3.Connection,
+    date_str: str,
+    rest_mode: dict[str, Any],
+    habit_dates_map: dict[int, set[str]] | None = None,
+    hrows: list[Any] | None = None,
+) -> list[dict[str, Any]]:
     """Find 3-13 day early drop-offs that match past Experience Vault lessons."""
     if rest_mode.get("active"):
         return []
@@ -865,16 +977,26 @@ def detect_early_dropoffs(conn: sqlite3.Connection, date_str: str, rest_mode: di
     if not lessons:
         return []
 
+    if hrows is None:
+        hrows = conn.execute("SELECT id, title FROM habits WHERE active = 1").fetchall()
+    if habit_dates_map is None:
+        last_map = {
+            int(r["habit_id"]): r["last_d"]
+            for r in conn.execute(
+                "SELECT habit_id, MAX(date) AS last_d FROM habit_logs WHERE completed = 1 AND date <= ? GROUP BY habit_id",
+                (date_str,),
+            ).fetchall()
+        }
+    else:
+        last_map = {hid: max(ds) for hid, ds in habit_dates_map.items() if ds}
+
     warnings: list[dict[str, Any]] = []
-    for h in conn.execute("SELECT id, title FROM habits WHERE active = 1").fetchall():
+    for h in hrows:
         hid = int(h["id"])
-        last_row = conn.execute(
-            "SELECT MAX(date) AS last_d FROM habit_logs WHERE habit_id = ? AND completed = 1 AND date <= ?",
-            (hid, date_str),
-        ).fetchone()
-        if not last_row or not last_row["last_d"]:
+        last_d = last_map.get(hid)
+        if not last_d:
             continue
-        gap = (anchor - date.fromisoformat(last_row["last_d"])).days
+        gap = (anchor - date.fromisoformat(last_d)).days
         if 3 <= gap < 14:
             matched = next(
                 (ls for ls in lessons if ls["habit_id"] == hid or h["title"].lower() in ls["target_name"].lower()),
@@ -1377,27 +1499,14 @@ def _is_date_rest_protected(conn: sqlite3.Connection, ds: str) -> bool:
     return bool(st and en and st <= ds <= en)
 
 
-def _compute_habit_streak(conn: sqlite3.Connection, habit_id: int, ref_date_str: str) -> tuple[int, int]:
-    hrow = conn.execute("SELECT recurrence FROM habits WHERE id = ?", (habit_id,)).fetchone()
-    recurrence = (hrow["recurrence"] if hrow else "daily") or "daily"
-
-    rest_rows = conn.execute(
-        "SELECT key, value FROM settings WHERE key IN ('rest_mode_active', 'rest_mode_start', 'rest_mode_end')"
-    ).fetchall()
-    rraw = {r["key"]: r["value"] for r in rest_rows}
-    rest_st = rraw.get("rest_mode_start", "")
-    rest_en = rraw.get("rest_mode_end", "")
-    rest_on = bool(rest_st and rest_en and rraw.get("rest_mode_active", "0") == "1")
-
-    rows = conn.execute(
-        """
-        SELECT date FROM habit_logs
-        WHERE habit_id = ? AND completed = 1 AND date <= ?
-        ORDER BY date DESC
-        """,
-        (habit_id, ref_date_str),
-    ).fetchall()
-    dates_set = {r["date"] for r in rows}
+def _calc_streak_from_dates(
+    dates_set: set[str],
+    recurrence: str,
+    ref_date_str: str,
+    rest_on: bool,
+    rest_st: str,
+    rest_en: str,
+) -> tuple[int, int]:
     if not dates_set:
         return 0, 0
 
@@ -1425,7 +1534,6 @@ def _compute_habit_streak(conn: sqlite3.Connection, habit_id: int, ref_date_str:
         else:
             break
 
-    # Best streak across scheduled dates
     min_d = date.fromisoformat(min(dates_set))
     best = 0
     run = 0
@@ -1439,6 +1547,40 @@ def _compute_habit_streak(conn: sqlite3.Connection, habit_id: int, ref_date_str:
             run = 0
         walk += timedelta(days=1)
     return current_streak, max(best, current_streak)
+
+
+def _fetch_all_habit_dates(conn: sqlite3.Connection, ref_date_str: str) -> dict[int, set[str]]:
+    out: dict[int, set[str]] = {}
+    for r in conn.execute(
+        "SELECT habit_id, date FROM habit_logs WHERE completed = 1 AND date <= ?",
+        (ref_date_str,),
+    ).fetchall():
+        out.setdefault(int(r["habit_id"]), set()).add(r["date"])
+    return out
+
+
+def _compute_habit_streak(conn: sqlite3.Connection, habit_id: int, ref_date_str: str) -> tuple[int, int]:
+    hrow = conn.execute("SELECT recurrence FROM habits WHERE id = ?", (habit_id,)).fetchone()
+    recurrence = (hrow["recurrence"] if hrow else "daily") or "daily"
+
+    rest_rows = conn.execute(
+        "SELECT key, value FROM settings WHERE key IN ('rest_mode_active', 'rest_mode_start', 'rest_mode_end')"
+    ).fetchall()
+    rraw = {r["key"]: r["value"] for r in rest_rows}
+    rest_st = rraw.get("rest_mode_start", "")
+    rest_en = rraw.get("rest_mode_end", "")
+    rest_on = bool(rest_st and rest_en and rraw.get("rest_mode_active", "0") == "1")
+
+    rows = conn.execute(
+        """
+        SELECT date FROM habit_logs
+        WHERE habit_id = ? AND completed = 1 AND date <= ?
+        ORDER BY date DESC
+        """,
+        (habit_id, ref_date_str),
+    ).fetchall()
+    dates_set = {r["date"] for r in rows}
+    return _calc_streak_from_dates(dates_set, recurrence, ref_date_str, rest_on, rest_st, rest_en)
 
 
 def get_habit_heatmap(conn: sqlite3.Connection, end_date_str: str, days: int = 30) -> dict[str, Any]:
@@ -1716,9 +1858,25 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             """,
             (date_str,),
         ).fetchall()
+        habit_dates_map = _fetch_all_habit_dates(conn, date_str)
+        rest_on = bool(rest_mode.get("active") and rest_mode.get("start_date") and rest_mode.get("end_date"))
+        rest_st = rest_mode.get("start_date") or ""
+        rest_en = rest_mode.get("end_date") or ""
+        precomputed_streaks: dict[int, int] = {}
+
         habits: list[dict[str, Any]] = []
         for hr in habit_rows:
-            cur_s, best_s = _compute_habit_streak(conn, hr["id"], date_str)
+            hid = int(hr["id"])
+            rec = (hr["recurrence"] or "daily") or "daily"
+            cur_s, best_s = _calc_streak_from_dates(
+                habit_dates_map.get(hid, set()),
+                rec,
+                date_str,
+                rest_on,
+                rest_st,
+                rest_en,
+            )
+            precomputed_streaks[hid] = cur_s
             item = dict(hr)
             raw_tiers = item.pop("difficulty_tiers_json", "[]")
             try:
@@ -1952,7 +2110,12 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
                 "metrics": json.loads(mr_row["metrics_json"] or "{}"),
                 "updated_at": mr_row["updated_at"],
             }
-        monthly_metrics_preview = gather_monthly_review_metrics(conn, date_str)
+        monthly_metrics_preview = gather_monthly_review_metrics(
+            conn,
+            date_str,
+            precomputed_streaks=precomputed_streaks,
+            settings=settings,
+        )
 
         start_7d = (date.fromisoformat(date_str) - timedelta(days=6)).isoformat()
         gym_7d = conn.execute(
@@ -1962,8 +2125,8 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             "SELECT COUNT(DISTINCT date) FROM study_logs WHERE date BETWEEN ? AND ?", (start_7d, date_str)
         ).fetchone()[0]
         compound_percentile = compute_compound_percentile(habits, int(gym_7d or 0), int(study_7d or 0))
-        lapsed_items = detect_lapsed_items(conn, date_str, rest_mode)
-        early_warnings = detect_early_dropoffs(conn, date_str, rest_mode)
+        lapsed_items = detect_lapsed_items(conn, date_str, rest_mode, habit_dates_map=habit_dates_map)
+        early_warnings = detect_early_dropoffs(conn, date_str, rest_mode, habit_dates_map=habit_dates_map)
         lapse_lessons = search_lapse_lessons(conn, "")
 
         return {
@@ -2354,12 +2517,18 @@ def get_practice_progression(skill: str | None = None) -> dict[str, Any]:
         }
 
 
-def gather_monthly_review_metrics(conn: sqlite3.Connection, date_str: str) -> dict[str, Any]:
+def gather_monthly_review_metrics(
+    conn: sqlite3.Connection,
+    date_str: str,
+    precomputed_streaks: dict[int, int] | None = None,
+    settings: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Aggregate 30-day metrics across Gym, Skill Practice, Study, Macros, Habits, and Mood/Sleep."""
     end_d = date.fromisoformat(date_str)
     start_d = end_d - timedelta(days=29)
     start_str = start_d.isoformat()
-    settings = get_settings(conn)
+    if settings is None:
+        settings = get_settings(conn)
 
     # 1. Gym PPL progression & volume
     wo_rows = conn.execute(
@@ -2429,17 +2598,26 @@ def gather_monthly_review_metrics(conn: sqlite3.Connection, date_str: str) -> di
 
     # 5. Habit Consistency & Level-Up Candidates
     h_rows = conn.execute(
-        "SELECT id, title, difficulty_tier, difficulty_tiers_json FROM habits WHERE active = 1 ORDER BY sort_order, id"
+        "SELECT id, title, recurrence, difficulty_tier, difficulty_tiers_json FROM habits WHERE active = 1 ORDER BY sort_order, id"
     ).fetchall()
     done_rows = conn.execute(
         "SELECT habit_id, COUNT(DISTINCT date) AS cnt FROM habit_logs WHERE completed = 1 AND date BETWEEN ? AND ? GROUP BY habit_id",
         (start_str, date_str),
     ).fetchall()
     done_map = {int(r["habit_id"]): int(r["cnt"]) for r in done_rows}
+    if precomputed_streaks is None:
+        all_hd = _fetch_all_habit_dates(conn, date_str)
+        rm = _get_rest_status(conn, date_str)
+        r_on = bool(rm.get("active") and rm.get("start_date") and rm.get("end_date"))
+        r_st = rm.get("start_date") or ""
+        r_en = rm.get("end_date") or ""
     habit_stats = []
     for h in h_rows:
         hid = int(h["id"])
-        cur_s, _ = _compute_habit_streak(conn, hid, date_str)
+        if precomputed_streaks is not None:
+            cur_s = precomputed_streaks.get(hid, 0)
+        else:
+            cur_s, _ = _calc_streak_from_dates(all_hd.get(hid, set()), (h["recurrence"] or "daily") or "daily", date_str, r_on, r_st, r_en)
         cnt = done_map.get(hid, 0)
         rate = min(100, round((cnt / 30) * 100))
         try:

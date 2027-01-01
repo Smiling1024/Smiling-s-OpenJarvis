@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -538,32 +539,35 @@ def apply_actions(date_str: str, actions: list[dict[str, Any]]) -> list[dict[str
     return applied
 
 
-def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
+_DEAD_OPENROUTER_MODELS: set[str] = set()
+
+
+def _run_openrouter_http(prompt: str, timeout: int = 12) -> str:
     api_key = _get_openrouter_api_key()
     if not api_key:
         raise RuntimeError("Neither `jarvis` CLI nor `OPENROUTER_API_KEY` environment variable is configured")
 
-    pref = (os.environ.get("OPENROUTER_MODEL") or "openrouter/free").strip() or "openrouter/free"
-    if pref.startswith("openrouter/") and pref != "openrouter/free" and pref.count("/") >= 2:
-        pref = pref[len("openrouter/") :]
-    models = list(
-        dict.fromkeys(
-            [
-                pref,
-                "openrouter/free",
-                "nvidia/nemotron-3.5-lightning:free",
-                "google/gemma-4-26b-a4b-it:free",
-                "z-ai/glm-5.3:free",
-            ]
-        )
-    )
+    env_model = (os.environ.get("OPENROUTER_MODEL") or "").strip()
+    if env_model.startswith("openrouter/") and env_model != "openrouter/free" and env_model.count("/") >= 2:
+        env_model = env_model[len("openrouter/") :]
+    candidates = [
+        env_model,
+        "google/gemini-2.0-flash-exp:free",
+        "qwen/qwen3-32b:free",
+        "openrouter/free",
+    ]
+    models = [m for m in dict.fromkeys(candidates) if m and m not in _DEAD_OPENROUTER_MODELS]
+    if not models:
+        models = ["openrouter/free"]
+
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "HTTP-Referer": os.environ.get("RENDER_EXTERNAL_URL", "https://liferebuild-jarvis.onrender.com"),
         "X-Title": "Jarvis Life OS",
     }
-    per_model_timeout = min(max(8, int(timeout)), 18)
+    budget = min(12.0, max(3.0, float(timeout)))
+    deadline = time.monotonic() + budget
     last_err = ""
     try:
         import httpx  # type: ignore
@@ -571,10 +575,16 @@ def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
         httpx = None  # type: ignore
 
     for model in models:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            last_err = last_err or "OpenRouter request exceeded 12s budget"
+            break
+        req_timeout = min(12.0, max(2.0, remaining))
         payload = {
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
+            "max_tokens": 900,
         }
         try:
             if httpx is not None:
@@ -582,7 +592,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers=headers,
                     json=payload,
-                    timeout=per_model_timeout,
+                    timeout=req_timeout,
                 )
                 status = resp.status_code
                 raw_text = resp.text
@@ -598,7 +608,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=per_model_timeout) as r:
+                    with urllib.request.urlopen(req, timeout=req_timeout) as r:
                         status = r.status
                         raw_text = r.read().decode("utf-8", errors="replace")
                         data = json.loads(raw_text) if status == 200 else {}
@@ -611,6 +621,8 @@ def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
                 text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
                 if text:
                     return text
+            if status == 404 and model != "openrouter/free":
+                _DEAD_OPENROUTER_MODELS.add(model)
             last_err = f"OpenRouter HTTP {status} ({model}): {raw_text[:160]}"
             logger.warning("%s", last_err)
         except Exception as exc:
@@ -619,17 +631,18 @@ def _run_openrouter_http(prompt: str, timeout: int = 20) -> str:
     raise RuntimeError(last_err or "OpenRouter request failed")
 
 
-def _run_jarvis(prompt: str, timeout: int = 25) -> str:
+def _run_jarvis(prompt: str, timeout: int = 12) -> str:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
     env["NO_COLOR"] = "1"
 
     has_cli = (Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None) and OPENJARVIS_CONFIG.exists()
     if not has_cli:
-        return _run_openrouter_http(prompt, timeout=timeout)
+        return _run_openrouter_http(prompt, timeout=min(12, timeout))
 
-    attempts = [None, "openrouter/openrouter/free", "openrouter/z-ai/glm-5.3:free"]
+    attempts = [None, "openrouter/openrouter/free"]
     last_err = ""
+    cli_timeout = min(12, max(4, int(timeout)))
     for fallback_model in attempts:
         cmd = [
             JARVIS_BIN,
@@ -646,13 +659,13 @@ def _run_jarvis(prompt: str, timeout: int = 25) -> str:
         cmd.append(prompt)
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cli_timeout, env=env)
         except FileNotFoundError:
-            return _run_openrouter_http(prompt, timeout=timeout)
+            return _run_openrouter_http(prompt, timeout=min(12, timeout))
         except subprocess.TimeoutExpired:
-            last_err = f"Timed out after {timeout}s"
-            logger.warning("jarvis ask timed out (%ss, model=%s), retrying fallback", timeout, fallback_model or "default")
-            continue
+            last_err = f"Timed out after {cli_timeout}s"
+            logger.warning("jarvis ask timed out (%ss, model=%s), retrying fallback", cli_timeout, fallback_model or "default")
+            break
 
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
@@ -662,7 +675,7 @@ def _run_jarvis(prompt: str, timeout: int = 25) -> str:
         logger.warning("jarvis ask failed rc=%s model=%s err=%s", proc.returncode, fallback_model or "default", last_err[:200])
 
     if _get_openrouter_api_key():
-        return _run_openrouter_http(prompt, timeout=timeout)
+        return _run_openrouter_http(prompt, timeout=min(12, timeout))
     raise RuntimeError(last_err or "OpenJarvis did not respond in time")
 
 

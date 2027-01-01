@@ -397,6 +397,11 @@ def auth_logout() -> JSONResponse:
 
 # ---- Core Routes ----
 
+@app.get("/health")
+def health_ping() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "openjarvis": get_openjarvis_status()}
@@ -1637,6 +1642,19 @@ def download_fixed_zip() -> FileResponse:
         zip_path,
         media_type="application/zip",
         filename="jarvis-fixed.zip",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/download/jarvis-fast.zip")
+def download_fast_zip() -> FileResponse:
+    zip_path = BASE_DIR.parent / "jarvis-fast.zip"
+    if not zip_path.exists():
+        raise HTTPException(status_code=404, detail="Archive not found")
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename="jarvis-fast.zip",
         headers={"Cache-Control": "no-store"},
     )
 
