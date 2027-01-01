@@ -480,10 +480,98 @@
     } catch (_) {}
   }
 
+  function persistLocalState(data) {
+    if (!data) return;
+    try {
+      const key = `lr_snapshot_${data.date || state.date}`;
+      localStorage.setItem(key, JSON.stringify(data));
+    } catch (_) {}
+  }
+
+  function recomputeLocalFinance(data) {
+    if (!data?.finance) return data;
+    const fin = data.finance;
+    const txs = fin.transactions || [];
+    const ds = data.date || state.date;
+    const monthKey = ds.slice(0, 7);
+
+    let totalInc = 0, totalExp = 0, totalSav = 0;
+    let mInc = 0, mExp = 0, mSav = 0, dExp = 0;
+    const bdMap = new Map();
+    const dailyMap = new Map();
+
+    for (const t of txs) {
+      const amt = Number(t.amount || 0);
+      const tDate = String(t.date || "");
+      const inMonth = tDate.slice(0, 7) === monthKey;
+      if (t.tx_type === "income") {
+        totalInc += amt;
+        if (inMonth) mInc += amt;
+      } else if (t.tx_type === "savings") {
+        totalSav += amt;
+        if (inMonth) mSav += amt;
+      } else {
+        totalExp += amt;
+        if (inMonth) {
+          mExp += amt;
+          const cname = t.category_name || "Other";
+          const cur = bdMap.get(cname) || { category_name: cname, color: t.category_color || "#7A98B3", amount: 0 };
+          cur.amount += amt;
+          bdMap.set(cname, cur);
+        }
+        if (tDate === ds) dExp += amt;
+      }
+      if (tDate) {
+        const dRec = dailyMap.get(tDate) || { exp: 0, inc: 0 };
+        if (t.tx_type === "expense") dRec.exp += amt;
+        else if (t.tx_type === "income") dRec.inc += amt;
+        dailyMap.set(tDate, dRec);
+      }
+    }
+
+    const round2 = (v) => Math.round(v * 100) / 100;
+    fin.summary = {
+      ...(fin.summary || {}),
+      month: monthKey,
+      current_balance: round2(totalInc - totalExp - totalSav),
+      total_income: round2(totalInc),
+      total_expense: round2(totalExp),
+      total_saved: round2(totalSav),
+      month_income: round2(mInc),
+      month_expense: round2(mExp),
+      month_savings: round2(mSav),
+      today_expense: round2(dExp),
+    };
+
+    const mExpTotal = Array.from(bdMap.values()).reduce((a, b) => a + b.amount, 0);
+    fin.expense_breakdown = Array.from(bdMap.values())
+      .sort((a, b) => b.amount - a.amount)
+      .map((item) => ({
+        ...item,
+        amount: round2(item.amount),
+        pct: mExpTotal > 0 ? Math.round((item.amount / mExpTotal) * 1000) / 10 : 0,
+      }));
+
+    const daily14 = [];
+    for (let i = 13; i >= 0; i--) {
+      const dStr = shiftISO(ds, -i);
+      const rec = dailyMap.get(dStr) || { exp: 0, inc: 0 };
+      daily14.push({
+        date: dStr,
+        label: dStr.slice(5).replace("-", "/"),
+        expense: round2(rec.exp),
+        income: round2(rec.inc),
+      });
+    }
+    fin.daily_spending_14d = daily14;
+    return data;
+  }
+
   async function loadSnapshot() {
     const data = await api(`/api/today?date=${encodeURIComponent(state.date)}`);
     state.data = data;
     if (data?.sync_version) applySyncVersion(data.sync_version);
+    persistLocalState(data);
     renderAll(data);
   }
 
@@ -772,6 +860,7 @@
 
   function patchTasksUI(data) {
     recomputeLocalSummary(data);
+    persistLocalState(data);
     renderEmergencyRadar(data);
     renderDashboard(data);
     renderPlanTasks(data);
@@ -784,29 +873,40 @@
 
   function patchHabitsUI(data) {
     recomputeLocalSummary(data);
+    persistLocalState(data);
     renderRoutines(data);
     renderDashboard(data);
   }
 
   function patchHealthUI(data, refreshProgression = false) {
     recomputeLocalSummary(data);
+    persistLocalState(data);
     renderMoreHealth(data, !refreshProgression);
     renderDashboard(data);
   }
 
   function patchStudyPracticeUI(data, refreshProgression = false) {
     recomputeLocalSummary(data);
+    persistLocalState(data);
     renderPracticeAndStudy(data, !refreshProgression);
     renderDashboard(data);
   }
 
   function patchWellbeingUI(data) {
+    persistLocalState(data);
     renderMoreWellbeing(data);
     renderDashboard(data);
   }
 
   function patchGoalsUI(data) {
+    persistLocalState(data);
     renderGoals(data);
+  }
+
+  function patchFinanceUI(data) {
+    recomputeLocalFinance(data);
+    persistLocalState(data);
+    renderFinance(data);
   }
 
   /* ---- Renderers ---- */
@@ -2328,33 +2428,107 @@
       if (state.data) renderFinance(state.data);
     });
     $("fin-cancel-edit-btn")?.addEventListener("click", resetFinForm);
-    $("fin-tx-form")?.addEventListener("submit", async (e) => {
+    $("fin-tx-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const amt = Number($("fin-amount")?.value || 0);
       if (!(amt > 0)) return;
-      const catId = finTxType === "savings" ? null : ($("fin-cat-sel")?.value ? Number($("fin-cat-sel").value) : null);
-      const payload = {
-        date: $("fin-date")?.value || state.date,
-        tx_type: finTxType,
-        category_id: catId,
-        amount: amt,
-        note: $("fin-note")?.value?.trim() || "",
-      };
-      let res;
-      if (editingFinTxId) {
-        res = await api(`/api/finance/transactions/${editingFinTxId}?date=${encodeURIComponent(state.date)}`, {
-          method: "PATCH",
-          body: JSON.stringify(payload),
-        });
-        toast("Transaction updated ✓");
-      } else {
-        res = await api("/api/finance/transactions", { method: "POST", body: JSON.stringify(payload) });
-        toast(finTxType === "income" ? "Income added ✓" : finTxType === "savings" ? "Saved transfer logged ✓" : "Expense logged ✓");
-      }
-      if (res.today) { state.data = res.today; renderAll(res.today); }
+      const editId = editingFinTxId ? Number(editingFinTxId) : 0;
+      const txDate = $("fin-date")?.value || state.date;
+      const txType = finTxType;
+      const catId = txType === "savings" ? null : ($("fin-cat-sel")?.value ? Number($("fin-cat-sel").value) : null);
+      const note = $("fin-note")?.value?.trim() || "";
+      const payload = { date: txDate, tx_type: txType, category_id: catId, amount: Math.round(amt * 100) / 100, note };
+      const snap = cloneData(state.data);
+
+      // Resolve category display metadata locally in 0ms
+      const cats = state.data?.finance?.categories || [];
+      const matchedCat = txType === "savings"
+        ? null
+        : (cats.find((c) => Number(c.id) === Number(catId)) || cats.find((c) => c.kind === (txType === "income" ? "income" : "expense")));
+      const cname = txType === "savings" ? "Savings Transfer" : (matchedCat?.name || (txType === "income" ? "Income" : "Expense"));
+      const ccolor = txType === "savings" ? "#5E8B7E" : (matchedCat?.color || "#7A98B3");
+
       resetFinForm();
+
+      if (editId) {
+        if (state.data?.finance) {
+          const item = (state.data.finance.transactions || []).find((x) => Number(x.id) === editId);
+          if (item) {
+            item.date = txDate;
+            item.tx_type = txType;
+            item.category_id = matchedCat ? Number(matchedCat.id) : null;
+            item.category_name = cname;
+            item.category_color = ccolor;
+            item.amount = payload.amount;
+            item.note = note;
+          }
+          patchFinanceUI(state.data);
+        }
+        toast("Transaction updated ✓");
+        (async () => {
+          const realId = await resolveRealId(editId);
+          if (!(realId > 0)) return;
+          const res = await api(`/api/finance/transactions/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          });
+          if (res.transaction && state.data?.finance) {
+            const idx = (state.data.finance.transactions || []).findIndex((x) => Number(x.id) === realId);
+            if (idx !== -1) {
+              state.data.finance.transactions[idx] = res.transaction;
+              patchFinanceUI(state.data);
+            }
+          }
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchFinanceUI(snap); }
+          toast(`Update failed: ${err.message}`);
+        });
+      } else {
+        const tempId = -Date.now();
+        const optTx = {
+          id: tempId,
+          date: txDate,
+          tx_type: txType,
+          category_id: matchedCat ? Number(matchedCat.id) : null,
+          category_name: cname,
+          category_color: ccolor,
+          amount: payload.amount,
+          note,
+          created_at: new Date().toISOString(),
+        };
+        if (state.data) {
+          if (!state.data.finance) state.data.finance = { categories: [], transactions: [], summary: {}, expense_breakdown: [], daily_spending_14d: [] };
+          state.data.finance.transactions = [optTx, ...(state.data.finance.transactions || [])];
+          patchFinanceUI(state.data);
+        }
+        toast(txType === "income" ? "Income added ✓" : txType === "savings" ? "Saved transfer logged ✓" : "Expense logged ✓");
+        const p = (async () => {
+          const realCatId = catId && catId < 0 ? await resolveRealId(catId) : catId;
+          const res = await api("/api/finance/transactions?lite=1", {
+            method: "POST",
+            body: JSON.stringify({ ...payload, category_id: realCatId || null }),
+          });
+          const realId = Number(res.transaction?.id || res.id || 0);
+          if (state.data?.finance?.transactions) {
+            const idx = state.data.finance.transactions.findIndex((x) => Number(x.id) === tempId);
+            if (idx !== -1 && res.transaction) {
+              state.data.finance.transactions[idx] = res.transaction;
+              patchFinanceUI(state.data);
+            } else if (idx !== -1 && realId > 0) {
+              state.data.finance.transactions[idx].id = realId;
+              patchFinanceUI(state.data);
+            }
+          }
+          return realId;
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchFinanceUI(snap); }
+          toast(`Transaction failed: ${err.message}`);
+          return 0;
+        });
+        pendingCreates.set(tempId, p);
+      }
     });
-    $("fin-tx-list")?.addEventListener("click", async (e) => {
+    $("fin-tx-list")?.addEventListener("click", (e) => {
       const editBtn = e.target.closest("[data-fintx-edit]");
       if (editBtn) {
         const tx = (state.data?.finance?.transactions || []).find((x) => Number(x.id) === Number(editBtn.dataset.fintxEdit));
@@ -2374,9 +2548,21 @@
       }
       const delBtn = e.target.closest("[data-fintx-del]");
       if (delBtn) {
-        const res = await api(`/api/finance/transactions/${delBtn.dataset.fintxDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-        if (res.today) { state.data = res.today; renderAll(res.today); }
+        const rawId = Number(delBtn.dataset.fintxDel);
+        const snap = cloneData(state.data);
+        if (state.data?.finance) {
+          state.data.finance.transactions = (state.data.finance.transactions || []).filter((x) => Number(x.id) !== rawId);
+          patchFinanceUI(state.data);
+        }
         toast("Transaction deleted");
+        (async () => {
+          const realId = await resolveRealId(rawId);
+          if (!(realId > 0)) return;
+          await api(`/api/finance/transactions/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+        })().catch((err) => {
+          if (snap) { state.data = snap; patchFinanceUI(snap); }
+          toast(`Delete failed: ${err.message}`);
+        });
       }
     });
     const openCatModal = () => {
@@ -2396,29 +2582,68 @@
     $("fc-color")?.addEventListener("input", () => {
       document.querySelectorAll("#fc-swatches .fin-swatch").forEach((x) => x.classList.remove("active"));
     });
-    $("fin-cat-form")?.addEventListener("submit", async (e) => {
+    $("fin-cat-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const name = $("fc-name")?.value?.trim();
       const kind = $("fc-kind")?.value || "expense";
       const color = $("fc-color")?.value || "#7A98B3";
       if (!name) return;
-      const res = await api(`/api/finance/categories?date=${encodeURIComponent(state.date)}`, {
-        method: "POST",
-        body: JSON.stringify({ name, kind, color }),
-      });
       $("fc-name").value = "";
-      if (res.today) { state.data = res.today; renderAll(res.today); }
-      if (res.category?.id && ((kind === "income" && finTxType === "income") || (kind === "expense" && finTxType === "expense"))) {
-        if ($("fin-cat-sel")) $("fin-cat-sel").value = String(res.category.id);
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      const optCat = { id: tempId, name, kind, color, is_default: 0 };
+      if (state.data) {
+        if (!state.data.finance) state.data.finance = { categories: [], transactions: [], summary: {}, expense_breakdown: [], daily_spending_14d: [] };
+        state.data.finance.categories = [...(state.data.finance.categories || []), optCat];
+        patchFinanceUI(state.data);
+        if (((kind === "income" && finTxType === "income") || (kind === "expense" && finTxType === "expense")) && $("fin-cat-sel")) {
+          $("fin-cat-sel").value = String(tempId);
+        }
       }
       toast(`Category "${name}" added ✓`);
+      const p = api(`/api/finance/categories?date=${encodeURIComponent(state.date)}&lite=1`, {
+        method: "POST",
+        body: JSON.stringify({ name, kind, color }),
+      })
+        .then((res) => {
+          const realId = Number(res.category?.id || res.id || 0);
+          if (state.data?.finance?.categories) {
+            const idx = state.data.finance.categories.findIndex((c) => Number(c.id) === tempId);
+            if (idx !== -1 && res.category) state.data.finance.categories[idx] = res.category;
+            else if (idx !== -1 && realId > 0) state.data.finance.categories[idx].id = realId;
+            const prevSel = $("fin-cat-sel")?.value;
+            patchFinanceUI(state.data);
+            if (prevSel === String(tempId) && realId > 0 && $("fin-cat-sel")) {
+              $("fin-cat-sel").value = String(realId);
+            }
+          }
+          return realId;
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchFinanceUI(snap); }
+          toast(`Category failed: ${err.message}`);
+          return 0;
+        });
+      pendingCreates.set(tempId, p);
     });
-    $("fc-list")?.addEventListener("click", async (e) => {
+    $("fc-list")?.addEventListener("click", (e) => {
       const del = e.target.closest("[data-fincat-del]");
       if (!del) return;
-      const res = await api(`/api/finance/categories/${del.dataset.fincatDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-      if (res.today) { state.data = res.today; renderAll(res.today); }
+      const rawId = Number(del.dataset.fincatDel);
+      const snap = cloneData(state.data);
+      if (state.data?.finance) {
+        state.data.finance.categories = (state.data.finance.categories || []).filter((c) => Number(c.id) !== rawId);
+        patchFinanceUI(state.data);
+      }
       toast("Category removed");
+      (async () => {
+        const realId = await resolveRealId(rawId);
+        if (!(realId > 0)) return;
+        await api(`/api/finance/categories/${realId}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" });
+      })().catch((err) => {
+        if (snap) { state.data = snap; patchFinanceUI(snap); }
+        toast(`Remove failed: ${err.message}`);
+      });
     });
 
     // Smart Email Sentinel & Native Web Push Events
@@ -2579,23 +2804,23 @@
       if ($("ep-send-status")) { $("ep-send-status").textContent = "Explicit Approval Required"; $("ep-send-status").className = "badge"; }
     });
 
-    $("asst-style-save-btn")?.addEventListener("click", async () => {
-      const btn = $("asst-style-save-btn");
-      btn.disabled = true;
-      btn.textContent = "Saving…";
-      try {
-        const res = await api("/api/assistant/style", {
-          method: "PUT",
-          body: JSON.stringify({
-            personal_writing_style: $("asst-style-input")?.value?.trim() || "",
-            personal_sample_replies: $("asst-samples-input")?.value?.trim() || "",
-            date: state.date,
-          }),
-        });
-        if (res.today) { state.data = res.today; renderAll(res.today); }
-        toast("Personal writing style & voice saved ✓");
-      } catch (err) { toast(err.message); }
-      finally { btn.disabled = false; btn.textContent = "Save Style"; }
+    $("asst-style-save-btn")?.addEventListener("click", () => {
+      const personal_writing_style = $("asst-style-input")?.value?.trim() || "";
+      const personal_sample_replies = $("asst-samples-input")?.value?.trim() || "";
+      const snap = cloneData(state.data);
+      if (state.data?.settings) {
+        state.data.settings.personal_writing_style = personal_writing_style;
+        state.data.settings.personal_sample_replies = personal_sample_replies;
+        persistLocalState(state.data);
+      }
+      toast("Personal writing style & voice saved ✓");
+      api("/api/assistant/style?lite=1", {
+        method: "PUT",
+        body: JSON.stringify({ personal_writing_style, personal_sample_replies, date: state.date }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderCopilot(snap); }
+        toast(err.message);
+      });
     });
 
     $("ep-polish-btn")?.addEventListener("click", async () => {
@@ -2701,19 +2926,27 @@
     });
 
     // Companion Token & Safari Shortcut Setup
-    $("cp-token-save-btn")?.addEventListener("click", async () => {
+    $("cp-token-save-btn")?.addEventListener("click", () => {
       const tok = $("cp-token-input")?.value?.trim() || "";
       if (!tok) { toast("Token cannot be empty"); return; }
-      const res = await api("/api/sentinel/config", {
+      const snap = cloneData(state.data);
+      if (state.data?.sentinel) {
+        state.data.sentinel.companion_token = tok;
+        persistLocalState(state.data);
+        renderCopilot(state.data);
+      }
+      toast("Companion token saved ✓");
+      api("/api/sentinel/config?lite=1", {
         method: "PUT",
         body: JSON.stringify({
           enabled: !!$("sen-enabled")?.checked,
           companion_token: tok,
           date: state.date,
         }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderCopilot(snap); }
+        toast(err.message);
       });
-      if (res.today) { state.data = res.today; renderAll(res.today); }
-      toast("Companion token saved ✓");
     });
 
     $("cp-copy-shortcut-btn")?.addEventListener("click", async () => {
@@ -2828,11 +3061,18 @@
       const wwDel = e.target.closest("[data-ww-del]");
       if (wwDel) {
         const sid = Number(wwDel.dataset.wwDel);
-        try {
-          const res = await api(`/api/watcher/${sid}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-          if (res.today) { state.data = res.today; renderAll(res.today); }
-          toast("Watched URL removed");
-        } catch (err) { toast(err.message); }
+        const snap = cloneData(state.data);
+        if (state.data?.watched_sites) {
+          state.data.watched_sites = state.data.watched_sites.filter((x) => Number(x.id) !== sid);
+          persistLocalState(state.data);
+          renderCopilot(state.data);
+        }
+        toast("Watched URL removed");
+        api(`/api/watcher/${sid}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" })
+          .catch((err) => {
+            if (snap) { state.data = snap; persistLocalState(snap); renderCopilot(snap); }
+            toast(err.message);
+          });
         return;
       }
       const alertReply = e.target.closest("[data-alert-reply]");
@@ -2865,19 +3105,47 @@
         const snap = cloneData(state.data);
         if (state.data?.email_alerts) {
           state.data.email_alerts = state.data.email_alerts.filter((a) => Number(a.id) !== aid);
+          persistLocalState(state.data);
           renderEmailAlerts(state.data);
         }
         toast("Alert dismissed");
-        api(`/api/sentinel/alerts/${aid}/dismiss?date=${encodeURIComponent(state.date)}`, { method: "POST" })
-          .then((res) => { if (res.today) { state.data = res.today; renderEmailAlerts(res.today); } })
-          .catch((err) => { state.data = snap; if (snap) renderEmailAlerts(snap); toast(err.message); });
+        api(`/api/sentinel/alerts/${aid}/dismiss?date=${encodeURIComponent(state.date)}&lite=1`, { method: "POST" })
+          .catch((err) => { state.data = snap; if (snap) { persistLocalState(snap); renderEmailAlerts(snap); } toast(err.message); });
         return;
       }
       const alertPlan = e.target.closest("[data-alert-plan]");
       if (alertPlan) {
-        const res = await api(`/api/sentinel/alerts/${alertPlan.dataset.alertPlan}/add-to-plan?date=${encodeURIComponent(state.date)}`, { method: "POST" });
-        if (res.today) { state.data = res.today; renderAll(res.today); }
+        const aid = Number(alertPlan.dataset.alertPlan);
+        const snap = cloneData(state.data);
+        const alertObj = (state.data?.email_alerts || []).find((a) => Number(a.id) === aid);
+        const tempId = -Date.now();
+        if (state.data && alertObj) {
+          alertObj.added_to_plan = true;
+          const tTitle = (alertObj.action_title || alertObj.subject || "Academic Update").slice(0, 140);
+          const tDate = alertObj.action_date || state.date;
+          const optTask = computeTaskUrgencyLocal({
+            id: tempId, date: tDate, title: tTitle, scheduled_time: alertObj.action_time || "09:00",
+            duration_min: 45, category: "focus", importance: 8, deadline_date: tDate, progress_pct: 0, completed: false,
+          }, state.date);
+          if (tDate === state.date) state.data.tasks = [...(state.data.tasks || []), optTask];
+          syncTaskIntoRadar(state.data, optTask);
+          patchTasksUI(state.data);
+          renderEmailAlerts(state.data);
+        }
         toast("Added to Day Plan ✓");
+        const p = api(`/api/sentinel/alerts/${aid}/add-to-plan?date=${encodeURIComponent(state.date)}&lite=1`, { method: "POST" })
+          .then((res) => {
+            const realId = Number(res.task_id || 0);
+            const item = (state.data?.tasks || []).find((x) => Number(x.id) === tempId);
+            if (item && realId > 0) { item.id = realId; syncTaskIntoRadar(state.data, item); patchTasksUI(state.data); }
+            return realId;
+          })
+          .catch((err) => {
+            if (snap) { state.data = snap; patchTasksUI(snap); renderEmailAlerts(snap); }
+            toast(err.message);
+            return 0;
+          });
+        pendingCreates.set(tempId, p);
         return;
       }
       const tg = e.target.closest("[data-task-toggle]");
@@ -3043,7 +3311,7 @@
     });
 
     // Low-Energy / Bare-Minimum Mode toggle (Dashboard & Routines)
-    const toggleLowEnergy = async () => {
+    const toggleLowEnergy = () => {
       const cur = !!state.data?.settings?.low_energy_mode;
       const snap = cloneData(state.data);
       if (state.data?.settings) {
@@ -3051,15 +3319,13 @@
         patchHabitsUI(state.data);
       }
       toast(!cur ? "Low-Energy Mode ON (Bare-Minimum active)" : "Low-Energy Mode OFF (Full routines)");
-      api("/api/settings/low-energy", {
+      api("/api/settings/low-energy?lite=1", {
         method: "PUT",
         body: JSON.stringify({ enabled: !cur, date: state.date }),
-      })
-        .then((d) => { state.data = d; patchHabitsUI(d); })
-        .catch((err) => {
-          if (snap) { state.data = snap; patchHabitsUI(snap); }
-          toast(err.message);
-        });
+      }).catch((err) => {
+        if (snap) { state.data = snap; patchHabitsUI(snap); }
+        toast(err.message);
+      });
     };
     $("dash-low-energy-btn")?.addEventListener("click", toggleLowEnergy);
     $("routines-low-energy-btn")?.addEventListener("click", toggleLowEnergy);
@@ -3079,21 +3345,34 @@
     $("rm-days")?.addEventListener("input", () => {
       $("rm-days-lbl").textContent = `${$("rm-days").value} day${$("rm-days").value === "1" ? "" : "s"}`;
     });
-    const endRestNow = async () => {
+    const endRestNow = () => {
       const strat = document.querySelector('input[name="rm-strategy"]:checked')?.value || (state.data?.rest_mode?.strategy || "freeze");
-      const d = await api("/api/settings/rest-mode", {
+      const snap = cloneData(state.data);
+      $("rest-modal").classList.remove("open");
+      if (state.data) {
+        state.data.rest_mode = { ...(state.data.rest_mode || {}), active: false, strategy: strat, days_remaining: 0 };
+        if (strat === "gradual_reset") {
+          (state.data.habits || []).forEach((h) => { h.difficulty_tier = 1; });
+          if (state.data.settings) state.data.settings.low_energy_mode = true;
+        }
+        recomputeLocalSummary(state.data);
+        persistLocalState(state.data);
+        renderRestBanner(state.data);
+        patchHabitsUI(state.data);
+      }
+      toast(strat === "gradual_reset" ? "Rest ended — resumed at Tier 1 / Bare-Minimum" : "Rest Mode ended");
+      api("/api/settings/rest-mode?lite=1", {
         method: "PUT",
         body: JSON.stringify({ active: false, days: 1, strategy: strat, date: state.date }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderRestBanner(snap); patchHabitsUI(snap); }
+        toast(err.message);
       });
-      $("rest-modal").classList.remove("open");
-      state.data = d;
-      renderAll(d);
-      toast(strat === "gradual_reset" ? "Rest ended — resumed at Tier 1 / Bare-Minimum" : "Rest Mode ended");
     };
     $("rm-end-btn")?.addEventListener("click", endRestNow);
-    document.addEventListener("click", async (e) => {
+    document.addEventListener("click", (e) => {
       if (e.target.closest("[data-end-rest]")) {
-        await endRestNow();
+        endRestNow();
         return;
       }
       const lvlBtn = e.target.closest("[data-habit-levelup]");
@@ -3119,18 +3398,36 @@
         }
       }
     });
-    $("rest-modal-form")?.addEventListener("submit", async (e) => {
+    $("rest-modal-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const days = Math.max(1, Math.min(30, Number($("rm-days").value || 3)));
       const strategy = document.querySelector('input[name="rm-strategy"]:checked')?.value || "freeze";
-      const d = await api("/api/settings/rest-mode", {
+      const snap = cloneData(state.data);
+      const endDt = shiftISO(state.date, days - 1);
+      $("rest-modal").classList.remove("open");
+      if (state.data) {
+        state.data.rest_mode = {
+          ...(state.data.rest_mode || {}),
+          active: true,
+          strategy,
+          start_date: state.date,
+          end_date: endDt,
+          days_total: days,
+          days_remaining: days,
+        };
+        recomputeLocalSummary(state.data);
+        persistLocalState(state.data);
+        renderRestBanner(state.data);
+        patchHabitsUI(state.data);
+      }
+      toast(`Rest & Reset active for ${days}d ✓`);
+      api("/api/settings/rest-mode?lite=1", {
         method: "PUT",
         body: JSON.stringify({ active: true, days, strategy, date: state.date }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderRestBanner(snap); patchHabitsUI(snap); }
+        toast(err.message);
       });
-      $("rest-modal").classList.remove("open");
-      state.data = d;
-      renderAll(d);
-      toast(`Rest & Reset active for ${days}d ✓`);
     });
 
     // Monthly Review Navigation & AI Generation
@@ -3236,18 +3533,26 @@
         renderVaultLessons(res.lessons || []);
       }, 180);
     });
-    $("vault-list")?.addEventListener("click", async (e) => {
+    $("vault-list")?.addEventListener("click", (e) => {
       const delBtn = e.target.closest("[data-lesson-del]");
       if (!delBtn) return;
-      const id = delBtn.dataset.lessonDel;
-      const res = await api(`/api/lessons/${id}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" });
-      if (res.today) { state.data = res.today; renderAll(res.today); }
-      const q = $("vault-search")?.value?.trim();
-      if (q) {
-        const filtered = await api(`/api/lessons?q=${encodeURIComponent(q)}`);
-        renderVaultLessons(filtered.lessons || []);
+      const id = Number(delBtn.dataset.lessonDel);
+      const snap = cloneData(state.data);
+      if (state.data?.lapse_lessons) {
+        state.data.lapse_lessons = state.data.lapse_lessons.filter((x) => Number(x.id) !== id);
+        persistLocalState(state.data);
+        const q = $("vault-search")?.value?.trim().toLowerCase() || "";
+        const shown = q
+          ? state.data.lapse_lessons.filter((l) => `${l.target_name} ${l.reason} ${l.solution}`.toLowerCase().includes(q))
+          : state.data.lapse_lessons;
+        renderVaultLessons(shown);
       }
       toast("Lesson removed");
+      api(`/api/lessons/${id}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" })
+        .catch((err) => {
+          if (snap) { state.data = snap; persistLocalState(snap); renderVaultLessons(snap.lapse_lessons || []); }
+          toast(`Delete failed: ${err.message}`);
+        });
     });
 
     // Modals
@@ -3625,12 +3930,20 @@
       });
     });
 
-    $("chat-clear-btn")?.addEventListener("click", async () => {
+    $("chat-clear-btn")?.addEventListener("click", () => {
       const r = state.chatRoom || "coach";
-      await api(`/api/chat?date=${encodeURIComponent(state.date)}&room=${encodeURIComponent(r)}`, { method: "DELETE" });
+      const prevMsgs = state.chatCache[r] ? [...state.chatCache[r]] : null;
       state.chatCache[r] = [];
       renderChatMessages([], r);
       toast(`Cleared ${CHAT_ROOM_META[r]?.title || r} history`);
+      api(`/api/chat?date=${encodeURIComponent(state.date)}&room=${encodeURIComponent(r)}`, { method: "DELETE" })
+        .catch((err) => {
+          if (prevMsgs) {
+            state.chatCache[r] = prevMsgs;
+            if (state.chatRoom === r) renderChatMessages(prevMsgs, r);
+          }
+          toast(`Clear failed: ${err.message}`);
+        });
     });
 
     // Dashboard Coach Trigger + 3 Quick-Action Pills
@@ -3814,19 +4127,41 @@
       pendingCreates.set(tempId, p);
     });
 
-    $("pr-new-skill-form")?.addEventListener("submit", async (e) => {
+    $("pr-new-skill-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const name = $("pr-skill-name").value.trim();
       const unit = $("pr-skill-unit").value.trim() || "score";
-      const res = await api(`/api/practice/skills?date=${encodeURIComponent(state.date)}`, {
+      if (!name) return;
+      $("pr-skill-name").value = "";
+      const snap = cloneData(state.data);
+      const tempId = -Date.now();
+      const optSkill = { id: tempId, name, metric_unit: unit, target_label: "" };
+      if (state.data) {
+        const list = state.data.practice_skills || [];
+        if (!list.some((s) => s.name.toLowerCase() === name.toLowerCase())) {
+          state.data.practice_skills = [...list, optSkill];
+        }
+        patchStudyPracticeUI(state.data, false);
+        if ($("pr-select")) $("pr-select").value = name;
+        if ($("ql-pr-select")) $("ql-pr-select").value = name;
+      }
+      toast(`Added skill: ${name} ✓`);
+      api(`/api/practice/skills?date=${encodeURIComponent(state.date)}&lite=1`, {
         method: "POST",
         body: JSON.stringify({ name, metric_unit: unit }),
-      });
-      $("pr-skill-name").value = "";
-      if (res.today) { state.data = res.today; patchStudyPracticeUI(res.today, true); }
-      if ($("pr-select")) $("pr-select").value = name;
-      loadPracticeProgression(name);
-      toast(`Added skill: ${name}`);
+      })
+        .then((res) => {
+          if (res.skill && state.data?.practice_skills) {
+            const idx = state.data.practice_skills.findIndex((s) => Number(s.id) === tempId || s.name.toLowerCase() === name.toLowerCase());
+            if (idx !== -1) state.data.practice_skills[idx] = res.skill;
+            persistLocalState(state.data);
+          }
+          loadPracticeProgression(name);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchStudyPracticeUI(snap, true); }
+          toast(`Skill add failed: ${err.message}`);
+        });
     });
 
     $("study-form")?.addEventListener("submit", async (e) => {
@@ -3951,12 +4286,23 @@
     $("health-date-next").addEventListener("click", async () => { state.date = shiftISO(state.date, 1); await loadSnapshot(); });
     $("health-date-lbl").addEventListener("click", async () => { state.date = localISO(); await loadSnapshot(); });
 
-    $("bw-save-btn").addEventListener("click", async () => {
-      const val = Number($("bw-input").value);
+    $("bw-save-btn").addEventListener("click", () => {
+      const val = Math.round(Number($("bw-input").value) * 10) / 10;
       if (!val || val < 25) return toast("Enter valid weight (kg)");
-      const res = await api("/api/body-weight", { method: "PUT", body: JSON.stringify({ date: state.date, weight_kg: val }) });
-      if (res.today) { state.data = res.today; renderAll(res.today); }
-      toast(`Body weight saved: ${val} kg`);
+      const snap = cloneData(state.data);
+      if (state.data) {
+        state.data.body_weight = { date: state.date, weight_kg: val };
+        if (state.data.summary) state.data.summary.body_weight_kg = val;
+        patchHealthUI(state.data, false);
+      }
+      toast(`Body weight saved: ${val} kg ✓`);
+      api("/api/body-weight?lite=1", {
+        method: "PUT",
+        body: JSON.stringify({ date: state.date, weight_kg: val }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; patchHealthUI(snap, false); }
+        toast(`Weight save failed: ${err.message}`);
+      });
     });
 
     $("ex-select").addEventListener("change", () => loadProgression($("ex-select").value));
@@ -4037,32 +4383,70 @@
       renderPplEditorRows(cur);
     });
 
-    $("ppl-save-tpl-btn")?.addEventListener("click", async () => {
+    $("ppl-save-tpl-btn")?.addEventListener("click", () => {
       if (!activeTemplateId) return;
+      const tplId = Number(activeTemplateId);
       const exercises = readPplEditorRows();
       if (!exercises.length) return toast("Add at least one exercise");
-      const d = await api(`/api/workouts/templates/${activeTemplateId}?date=${encodeURIComponent(state.date)}`, {
+      const snap = cloneData(state.data);
+      const tpl = (state.data?.workout_templates || []).find((t) => Number(t.id) === tplId);
+      if (tpl) {
+        tpl.exercises = exercises;
+        persistLocalState(state.data);
+        renderMoreHealth(state.data, true);
+        openPplEditor(tplId);
+      }
+      toast("Split template updated ✓");
+      api(`/api/workouts/templates/${tplId}?date=${encodeURIComponent(state.date)}&lite=1`, {
         method: "PUT",
         body: JSON.stringify({ exercises }),
+      }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderMoreHealth(snap, true); openPplEditor(tplId); }
+        toast(`Template save failed: ${err.message}`);
       });
-      state.data = d;
-      renderAll(d);
-      openPplEditor(activeTemplateId);
-      toast("Split template updated ✓");
     });
 
-    $("ppl-log-all-btn")?.addEventListener("click", async () => {
+    $("ppl-log-all-btn")?.addEventListener("click", () => {
       const exercises = readPplEditorRows();
       if (!exercises.length) return toast("Add at least one exercise");
-      const url = activeTemplateId ? `/api/workouts/templates/${activeTemplateId}/apply` : "/api/workouts/bulk";
-      const d = await api(url, {
+      const tplId = activeTemplateId ? Number(activeTemplateId) : 0;
+      const snap = cloneData(state.data);
+      $("ppl-editor").style.display = "none";
+      const baseTemp = -Date.now();
+      const tempItems = exercises.map((ex, i) => ({
+        id: baseTemp - i,
+        date: state.date,
+        exercise: ex.exercise,
+        sets: Number(ex.sets || 3),
+        reps: Number(ex.reps || 10),
+        weight_kg: Math.round(Number(ex.weight_kg || 0) * 10) / 10,
+        notes: ex.notes || "",
+      }));
+      if (state.data) {
+        state.data.workouts = [...tempItems.reverse(), ...(state.data.workouts || [])];
+        patchHealthUI(state.data, false);
+      }
+      toast(`Logged ${exercises.length} exercises ✓`);
+      const url = tplId ? `/api/workouts/templates/${tplId}/apply?lite=1` : "/api/workouts/bulk?lite=1";
+      api(url, {
         method: "POST",
         body: JSON.stringify({ date: state.date, exercises }),
-      });
-      $("ppl-editor").style.display = "none";
-      state.data = d;
-      renderAll(d);
-      toast(`Logged ${exercises.length} exercises ✓`);
+      })
+        .then((res) => {
+          const ids = res.ids || [];
+          tempItems.forEach((tmpItem, idx) => {
+            if (ids[idx]) {
+              const target = (state.data?.workouts || []).find((x) => Number(x.id) === Number(tmpItem.id));
+              if (target) target.id = Number(ids[idx]);
+            }
+          });
+          if (state.data) patchHealthUI(state.data, false);
+          if (exercises[0]?.exercise) loadProgression(exercises[0].exercise);
+        })
+        .catch((err) => {
+          if (snap) { state.data = snap; patchHealthUI(snap, false); }
+          toast(`Bulk log failed: ${err.message}`);
+        });
     });
 
     $("workout-form").addEventListener("submit", async (e) => {
@@ -4213,7 +4597,7 @@
       finally { $("cp-btn").disabled = false; $("cp-btn").textContent = "Analyze"; }
     });
 
-    $("copilot-results").addEventListener("click", async (e) => {
+    $("copilot-results").addEventListener("click", (e) => {
       const ct = e.target.closest("[data-convert-task]");
       if (ct) {
         const body = { date: state.date, title: ct.dataset.convertTask, scheduled_time: "", duration_min: 30, category: "focus", importance: 5, deadline_date: state.date, progress_pct: 0 };
@@ -4241,7 +4625,21 @@
         return;
       }
       const nd = e.target.closest("[data-note-del]");
-      if (nd) { const d = await api(`/api/reading-notes/${nd.dataset.noteDel}?date=${encodeURIComponent(state.date)}`, { method: "DELETE" }); state.data = d; renderAll(d); }
+      if (nd) {
+        const nid = Number(nd.dataset.noteDel);
+        const snap = cloneData(state.data);
+        if (state.data?.reading_notes) {
+          state.data.reading_notes = state.data.reading_notes.filter((n) => Number(n.id) !== nid);
+          persistLocalState(state.data);
+          renderCopilot(state.data);
+        }
+        toast("Note deleted");
+        api(`/api/reading-notes/${nid}?date=${encodeURIComponent(state.date)}&lite=1`, { method: "DELETE" })
+          .catch((err) => {
+            if (snap) { state.data = snap; persistLocalState(snap); renderCopilot(snap); }
+            toast(err.message);
+          });
+      }
     });
 
     // Customize modal
@@ -4254,12 +4652,28 @@
       $("set-f").value = s.fat_goal || 68;
       $("customize-modal").classList.add("open");
     });
-    $("customize-form").addEventListener("submit", async (e) => {
+    $("customize-form").addEventListener("submit", (e) => {
       e.preventDefault();
-      await api("/api/goals", { method: "PATCH", body: JSON.stringify({ calorie_goal: Number($("set-cal").value), water_goal_ml: Number($("set-water").value), protein_goal: Number($("set-p").value), carbs_goal: Number($("set-c").value), fat_goal: Number($("set-f").value) }) });
+      const body = {
+        calorie_goal: Number($("set-cal").value),
+        water_goal_ml: Number($("set-water").value),
+        protein_goal: Number($("set-p").value),
+        carbs_goal: Number($("set-c").value),
+        fat_goal: Number($("set-f").value),
+      };
+      const snap = cloneData(state.data);
       $("customize-modal").classList.remove("open");
-      await loadSnapshot();
-      toast("Targets saved");
+      if (state.data?.settings) {
+        Object.assign(state.data.settings, body);
+        recomputeLocalSummary(state.data);
+        persistLocalState(state.data);
+        renderAll(state.data);
+      }
+      toast("Targets saved ✓");
+      api("/api/goals", { method: "PATCH", body: JSON.stringify(body) }).catch((err) => {
+        if (snap) { state.data = snap; persistLocalState(snap); renderAll(snap); }
+        toast(`Target save failed: ${err.message}`);
+      });
     });
 
     // Coach Sheet & Voice
