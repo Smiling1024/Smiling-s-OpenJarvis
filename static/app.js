@@ -62,7 +62,19 @@
     scorecardTimer: null,
     chatRoom: "coach",
     chatCache: { coach: null, reader: null, planner: null },
+    syncVersion: "",
+    syncTimer: null,
+    syncInFlight: false,
   };
+  const pendingCreates = new Map();
+
+  function applySyncVersion(ver) {
+    const v = String(ver || "").trim();
+    if (!v) return;
+    if (!state.syncVersion || Number(v) > Number(state.syncVersion)) {
+      state.syncVersion = v;
+    }
+  }
 
   function toast(msg, delay = 0) {
     setTimeout(() => {
@@ -312,7 +324,10 @@
       headers: { "Content-Type": "application/json" },
       ...opts,
     });
+    const hdrVer = res.headers.get("X-Sync-Version");
+    if (hdrVer) applySyncVersion(hdrVer);
     if (res.status === 401 && !url.startsWith("/api/auth/")) {
+      stopRealtimeSync();
       showGate(true);
       throw new Error("Authentication required");
     }
@@ -325,6 +340,8 @@
       throw new Error(msg);
     }
     const data = await res.json();
+    if (data && data.sync_version) applySyncVersion(data.sync_version);
+    if (data && data.today && data.today.sync_version) applySyncVersion(data.today.sync_version);
     if (
       method !== "GET" &&
       /^\/api\/(habits|study|practice|workouts|nutrition|water|checkin|finance|coach|rest-mode|goals)/.test(url)
@@ -466,7 +483,58 @@
   async function loadSnapshot() {
     const data = await api(`/api/today?date=${encodeURIComponent(state.date)}`);
     state.data = data;
+    if (data?.sync_version) applySyncVersion(data.sync_version);
     renderAll(data);
+  }
+
+  async function checkSyncVersion() {
+    if (document.body.classList.contains("app-locked")) return;
+    if (document.visibilityState !== "visible") return;
+    if (state.syncInFlight || state.sending || pendingCreates.size > 0) return;
+    try {
+      const res = await fetch("/api/sync-version", { credentials: "same-origin" });
+      if (res.status === 401) {
+        stopRealtimeSync();
+        showGate(true);
+        return;
+      }
+      if (!res.ok) return;
+      const d = await res.json();
+      const serverVer = String(d?.version || "").trim();
+      if (!serverVer) return;
+      if (!state.syncVersion) {
+        state.syncVersion = serverVer;
+        return;
+      }
+      if (Number(serverVer) > Number(state.syncVersion)) {
+        state.syncInFlight = true;
+        try {
+          state.chatCache = { coach: null, reader: null, planner: null };
+          const drawerOpen = $("coach-drawer")?.classList.contains("open");
+          await Promise.all([
+            loadSnapshot(),
+            drawerOpen ? loadChat(state.chatRoom) : Promise.resolve(),
+          ]);
+          applySyncVersion(serverVer);
+        } finally {
+          state.syncInFlight = false;
+        }
+      }
+    } catch (_) {
+      state.syncInFlight = false;
+    }
+  }
+
+  function startRealtimeSync() {
+    stopRealtimeSync();
+    state.syncTimer = setInterval(checkSyncVersion, 2000);
+  }
+
+  function stopRealtimeSync() {
+    if (state.syncTimer) {
+      clearInterval(state.syncTimer);
+      state.syncTimer = null;
+    }
   }
 
   async function loadScheduleRange() {
@@ -1546,7 +1614,10 @@
     }
   }
 
+  let pendingWipeAll = false;
+
   function requestDeleteHabit(habitId, habitTitle = "") {
+    pendingWipeAll = false;
     pendingDeleteHabitId = Number(habitId);
     if ($("cm-title")) $("cm-title").textContent = "Delete Routine?";
     if ($("cm-msg")) {
@@ -1554,6 +1625,18 @@
         ? `Permanently remove "${habitTitle}" from your database?`
         : "Permanently remove this routine from your database?";
     }
+    if ($("cm-confirm-btn")) $("cm-confirm-btn").textContent = "Delete";
+    $("confirm-modal")?.classList.add("open");
+  }
+
+  function requestWipeAllData() {
+    pendingDeleteHabitId = null;
+    pendingWipeAll = true;
+    if ($("cm-title")) $("cm-title").textContent = "Wipe All Data & Start Fresh?";
+    if ($("cm-msg")) {
+      $("cm-msg").textContent = "This permanently deletes all routines, tasks, workouts, macros, check-ins, finance entries, and chat history so you start with a 100% clean slate. Your password and Face ID remain intact.";
+    }
+    if ($("cm-confirm-btn")) $("cm-confirm-btn").textContent = "Wipe Everything";
     $("confirm-modal")?.classList.add("open");
   }
 
@@ -1786,11 +1869,12 @@
 
   function renderMoreWellbeing(data) {
     const ci = data.checkin;
-    $("ci-mood").value = ci.mood;
-    $("ci-energy").value = ci.energy;
-    $("ci-sleep-h").value = ci.sleep_hours;
-    $("ci-sleep-q").value = ci.sleep_quality;
-    $("ci-journal").value = ci.journal || "";
+    const activeEl = document.activeElement;
+    if (activeEl !== $("ci-mood")) $("ci-mood").value = ci.mood;
+    if (activeEl !== $("ci-energy")) $("ci-energy").value = ci.energy;
+    if (activeEl !== $("ci-sleep-h")) $("ci-sleep-h").value = ci.sleep_hours;
+    if (activeEl !== $("ci-sleep-q")) $("ci-sleep-q").value = ci.sleep_quality;
+    if (activeEl !== $("ci-journal")) $("ci-journal").value = ci.journal || "";
     updateCheckinLabels();
 
     // Custom SVG Mood / Energy / Sleep trend chart
@@ -2708,8 +2792,6 @@
       await loadSnapshot();
     });
 
-    const pendingCreates = new Map();
-
     async function resolveRealId(id) {
       const n = Number(id);
       if (n < 0 && pendingCreates.has(n)) {
@@ -3251,6 +3333,30 @@
       $("hm-daily-btn")?.classList.toggle("active", document.querySelectorAll("#hm-days-row [data-day].active").length === 7);
     });
     $("cm-confirm-btn")?.addEventListener("click", async () => {
+      if (pendingWipeAll) {
+        pendingWipeAll = false;
+        const btn = $("cm-confirm-btn");
+        if (btn) btn.disabled = true;
+        try {
+          const res = await api(`/api/admin/wipe-data?date=${encodeURIComponent(state.date)}`, { method: "POST" });
+          $("confirm-modal")?.classList.remove("open");
+          state.chatCache = { coach: null, reader: null, planner: null };
+          state.scheduleRange = { start: "", end: "", by_date: {} };
+          if (res.today) {
+            state.data = res.today;
+            renderAll(res.today);
+          } else {
+            await loadSnapshot();
+          }
+          await loadChat(state.chatRoom);
+          toast("All data wiped — clean slate ready ✓");
+        } catch (err) {
+          toast(`Wipe failed: ${err.message}`);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+        return;
+      }
       if (!pendingDeleteHabitId) return;
       const rawId = Number(pendingDeleteHabitId);
       pendingDeleteHabitId = null;
@@ -4320,8 +4426,15 @@
     async function completeUnlock() {
       showGate(false);
       await Promise.all([loadHealth(), loadSnapshot(), loadChat(), loadPasskeys()]);
+      startRealtimeSync();
       handlePostAuthRoute();
     }
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !document.body.classList.contains("app-locked")) {
+        checkSyncVersion();
+      }
+    });
 
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -4338,6 +4451,7 @@
     $("faceid-login-btn")?.addEventListener("click", () => unlockWithPasskey(completeUnlock));
     $("settings-passkey-reg-btn")?.addEventListener("click", registerBiometricPasskey);
     $("more-passkey-reg-btn")?.addEventListener("click", registerBiometricPasskey);
+    $("wipe-all-data-btn")?.addEventListener("click", requestWipeAllData);
 
     document.addEventListener("click", async (e) => {
       const delBtn = e.target.closest(".del-passkey-btn");
@@ -4355,6 +4469,7 @@
     });
 
     async function lockNow() {
+      stopRealtimeSync();
       await api("/api/auth/logout", { method: "POST" }).catch(() => {});
       state.data = null;
       showGate(true);
