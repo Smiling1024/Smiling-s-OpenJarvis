@@ -49,8 +49,17 @@ html, body {
   font-family: var(--font);
   font-size: 15px;
   line-height: 1.5;
+  touch-action: manipulation;
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
+}
+
+body.app-locked .app-container,
+body.app-locked .bottom-nav,
+body.app-locked .modal-backdrop,
+body.app-locked .coach-drawer {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .tabular { font-variant-numeric: tabular-nums; }
@@ -73,10 +82,26 @@ button { cursor: pointer; border: none; background: transparent; }
   display: block;
   animation: fadeUp 240ms var(--ease);
 }
+.view.active.slide-from-right {
+  animation: slideInFromRight 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.view.active.slide-from-left {
+  animation: slideInFromLeft 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
 
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes slideInFromRight {
+  from { opacity: 0; transform: translateX(26px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+
+@keyframes slideInFromLeft {
+  from { opacity: 0; transform: translateX(-26px); }
+  to { opacity: 1; transform: translateX(0); }
 }
 
 /* ---- Cards & Typography ---- */
@@ -180,11 +205,12 @@ button { cursor: pointer; border: none; background: transparent; }
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
-  font-size: 0.86rem;
+  font-size: 16px;
   outline: none;
   transition: border-color 160ms var(--ease);
   min-width: 0;
 }
+input, textarea, select { font-size: 16px !important; }
 .textarea { height: auto; padding: 11px 12px; resize: vertical; line-height: 1.5; }
 .input:focus, .textarea:focus, .select:focus { border-color: var(--border-strong); }
 .input-full { width: 100%; }
@@ -1633,6 +1659,124 @@ body.companion-mode #coach-close-btn {
   height: 30px;
   font-size: 0.78rem;
 }
+
+/* ---- Minimalist 0.8s Boot Splash & Face ID Gate ---- */
+
+.boot-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  background: #0b0c0e;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 1;
+  transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.boot-splash.fade-out {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.boot-splash-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.boot-emblem {
+  width: 54px;
+  height: 54px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  animation: jarvisBreathe 800ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.boot-wordmark {
+  font-size: 0.76rem;
+  font-weight: 600;
+  letter-spacing: 0.28em;
+  color: var(--text-secondary);
+  padding-left: 0.28em;
+}
+
+.boot-bar {
+  width: 128px;
+  height: 2px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.boot-bar-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  animation: bootProgress 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes jarvisBreathe {
+  0% { opacity: 0.4; transform: scale(0.92); box-shadow: 0 0 0 0 rgba(75, 155, 126, 0); }
+  55% { opacity: 1; transform: scale(1.03); box-shadow: 0 0 24px 2px rgba(75, 155, 126, 0.18); }
+  100% { opacity: 1; transform: scale(1); box-shadow: 0 0 12px 0 rgba(75, 155, 126, 0.08); }
+}
+
+@keyframes bootProgress {
+  from { transform: scaleX(0.06); }
+  to { transform: scaleX(1); }
+}
+
+.faceid-btn {
+  width: 100%;
+  height: 46px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(75, 155, 126, 0.45);
+  background: rgba(75, 155, 126, 0.14);
+  color: #dff3eb;
+  font-size: 0.9rem;
+  font-weight: 600;
+  transition: background 160ms var(--ease), transform 120ms var(--ease);
+}
+
+.faceid-btn:hover { background: rgba(75, 155, 126, 0.24); }
+.faceid-btn:active { transform: scale(0.985); }
+
+.login-divider {
+  position: relative;
+  text-align: center;
+  margin: 14px 0 4px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.login-divider::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background: var(--border);
+}
+
+.login-divider span {
+  position: relative;
+  background: var(--surface);
+  padding: 0 10px;
+}
+
 
 
 

@@ -13,20 +13,51 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=20270101_v7">
+  <link rel="stylesheet" href="/static/styles.css?v=20270101_v8">
 </head>
-<body>
-  <!-- Password Login Gate -->
+<body class="app-locked">
+  <!-- Minimalist 0.8s Boot-Up Opening Splash -->
+  <div id="boot-splash" class="boot-splash" aria-hidden="true">
+    <div class="boot-splash-inner">
+      <div class="boot-emblem">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="8"/>
+          <circle cx="12" cy="12" r="3"/>
+          <line x1="12" y1="2" x2="12" y2="4"/>
+          <line x1="12" y1="20" x2="12" y2="22"/>
+        </svg>
+      </div>
+      <div class="boot-wordmark">JARVIS</div>
+      <div class="boot-bar"><div class="boot-bar-fill"></div></div>
+    </div>
+  </div>
+
+  <!-- Biometric & Password Login Gate -->
   <div id="login-gate" class="login-gate">
     <div class="login-card">
       <div style="width:40px;height:40px;margin:0 auto 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border-strong);display:flex;align-items:center;justify-content:center;color:var(--accent);">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
       </div>
       <h1 style="margin:0 0 6px;font-size:1.25rem;font-weight:600;letter-spacing:-0.02em;">Jarvis Life OS</h1>
-      <p style="margin:0 0 18px;font-size:0.84rem;color:var(--text-muted);">請輸入密碼解鎖個人系統</p>
+      <p id="login-subtitle" style="margin:0 0 18px;font-size:0.84rem;color:var(--text-muted);">使用 Face ID / Touch ID 或密碼解鎖個人系統</p>
+      <div id="faceid-wrap" style="display:none;margin-bottom:12px;">
+        <button id="faceid-login-btn" class="faceid-btn" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M4 8V6a2 2 0 0 1 2-2h2"/>
+            <path d="M16 4h2a2 2 0 0 1 2 2v2"/>
+            <path d="M4 16v2a2 2 0 0 0 2 2h2"/>
+            <path d="M16 20h2a2 2 0 0 0 2-2v-2"/>
+            <path d="M9 10v.5M15 10v.5"/>
+            <path d="M12 10v3.5l-1 .5"/>
+            <path d="M9.5 16a4 4 0 0 0 5 0"/>
+          </svg>
+          <span>Unlock with Face ID / Touch ID</span>
+        </button>
+        <div class="login-divider"><span>or password / PIN</span></div>
+      </div>
       <form id="login-form" style="display:flex;flex-direction:column;gap:10px;">
-        <input id="login-password" class="input input-full" type="password" placeholder="Password…" autocomplete="current-password" required style="text-align:center;height:42px;">
-        <button class="btn-primary" type="submit" style="height:42px;">Unlock</button>
+        <input id="login-password" class="input input-full" type="password" placeholder="Master Password / PIN…" autocomplete="current-password" required style="text-align:center;height:44px;">
+        <button class="btn-primary" type="submit" style="height:44px;">Unlock</button>
       </form>
       <div id="login-error" class="login-error"></div>
     </div>
@@ -698,6 +729,10 @@
           <button class="seg-btn" type="button" data-more-sub="review">Monthly Review</button>
           <button class="seg-btn" type="button" data-more-sub="vault">Experience Vault</button>
         </div>
+        <button id="more-lock-now-btn" class="btn-ghost" type="button" title="Lock Jarvis OS Now">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          <span>Lock Now</span>
+        </button>
       </div>
 
       <!-- More: Mood & Sleep -->
@@ -882,6 +917,19 @@
           <div id="vault-list" class="day-plan-list"></div>
         </article>
       </div>
+
+      <!-- More: Security & Biometrics -->
+      <article id="sec-passkey-card" class="card" style="margin-top:16px;">
+        <div class="card-head">
+          <div>
+            <div class="section-label" style="margin-bottom:2px;">Security &amp; Biometrics</div>
+            <h2 class="card-title">Face ID / Touch ID Passkey</h2>
+            <div class="card-sub">Link this iPhone or iPad for one-tap biometric unlock on launch</div>
+          </div>
+          <button id="more-passkey-reg-btn" class="btn-accent" type="button">Register Face ID</button>
+        </div>
+        <div id="more-passkey-list" class="day-plan-list"></div>
+      </article>
     </section>
   </main>
 
@@ -1071,6 +1119,16 @@
         </div>
         <button class="btn-primary" type="submit">Save</button>
       </form>
+      <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+        <div class="card-head" style="margin-bottom:8px;">
+          <div>
+            <div class="section-label" style="margin-bottom:2px;">Biometric Security</div>
+            <div style="font-size:0.88rem;font-weight:600;">Face ID / Touch ID Passkey</div>
+          </div>
+          <button id="settings-passkey-reg-btn" class="btn-accent" type="button" style="height:32px;font-size:0.78rem;">Register Device</button>
+        </div>
+        <div id="settings-passkey-list" class="day-plan-list"></div>
+      </div>
     </div>
   </div>
 
@@ -1329,6 +1387,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20270101_v7"></script>
+  <script src="/static/app.js?v=20270101_v8"></script>
 </body>
 </html>

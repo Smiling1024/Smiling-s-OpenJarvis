@@ -78,8 +78,167 @@
   }
 
   function showGate(show) {
+    document.body.classList.toggle("app-locked", !!show);
     $("login-gate").classList.toggle("hidden", !show);
-    if (show) setTimeout(() => $("login-password")?.focus(), 100);
+    if (show) {
+      refreshPasskeyStatus();
+      setTimeout(() => {
+        if ($("faceid-wrap")?.style.display === "none") $("login-password")?.focus();
+      }, 120);
+    }
+  }
+
+  function b64uToBuf(b64u) {
+    const pad = "=".repeat((4 - (b64u.length % 4)) % 4);
+    const bin = atob((b64u + pad).replace(/-/g, "+").replace(/_/g, "/"));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
+
+  function bufToB64u(buf) {
+    const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  async function refreshPasskeyStatus() {
+    const wrap = $("faceid-wrap");
+    if (!wrap) return;
+    if (!window.PublicKeyCredential) {
+      wrap.style.display = "none";
+      return;
+    }
+    try {
+      const res = await fetch("/api/auth/webauthn/status", { credentials: "same-origin" });
+      if (!res.ok) { wrap.style.display = "none"; return; }
+      const st = await res.json();
+      wrap.style.display = st.has_passkey ? "block" : "none";
+    } catch (_) {
+      wrap.style.display = "none";
+    }
+  }
+
+  function renderPasskeyList(creds) {
+    const rows = Array.isArray(creds) ? creds : [];
+    const html = rows.length
+      ? rows.map((c) => `
+        <div class="plan-row" style="padding:8px 10px;">
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:0.84rem;font-weight:500;">${esc(c.device_label || "Face ID / Passkey")}</div>
+            <div class="card-sub tabular">Added ${esc((c.created_at || "").slice(0, 10))} · Uses: ${Number(c.sign_count || 0)}</div>
+          </div>
+          <button class="icon-btn del-passkey-btn" type="button" data-cred-id="${Number(c.id)}" title="Remove Passkey" aria-label="Remove Passkey">×</button>
+        </div>`).join("")
+      : `<div class="card-sub" style="padding:6px 0;">No Face ID / Passkey registered yet. Tap above on your iPhone/iPad to link biometrics.</div>`;
+    ["settings-passkey-list", "more-passkey-list"].forEach((id) => {
+      const el = $(id);
+      if (el) el.innerHTML = html;
+    });
+  }
+
+  async function loadPasskeys() {
+    try {
+      const d = await api("/api/auth/webauthn/credentials");
+      renderPasskeyList(d.credentials || []);
+      await refreshPasskeyStatus();
+    } catch (_) {}
+  }
+
+  async function registerBiometricPasskey() {
+    if (!window.PublicKeyCredential || !navigator.credentials?.create) {
+      toast("WebAuthn Passkeys require HTTPS or Safari on iOS/iPadOS");
+      return;
+    }
+    try {
+      const opts = await api("/api/auth/webauthn/register/options", { method: "POST", body: JSON.stringify({}) });
+      const pk = opts.publicKey;
+      const publicKey = {
+        ...pk,
+        challenge: b64uToBuf(pk.challenge),
+        user: { ...pk.user, id: b64uToBuf(pk.user.id) },
+        excludeCredentials: (pk.excludeCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) })),
+      };
+      const cred = await navigator.credentials.create({ publicKey });
+      if (!cred) throw new Error("Passkey creation cancelled");
+      const resp = cred.response;
+      const spki = typeof resp.getPublicKey === "function" ? resp.getPublicKey() : null;
+      const alg = typeof resp.getPublicKeyAlgorithm === "function" ? resp.getPublicKeyAlgorithm() : -7;
+      const ua = navigator.userAgent || "";
+      const deviceLabel = /iPad/.test(ua) ? "iPad Face ID / Touch ID" : /iPhone/.test(ua) ? "iPhone Face ID / Touch ID" : /Mac/.test(ua) ? "Mac Touch ID" : "Device Passkey";
+      const saved = await api("/api/auth/webauthn/register/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          challenge_token: opts.challenge_token,
+          credential_id: cred.id || bufToB64u(cred.rawId),
+          client_data_json: bufToB64u(resp.clientDataJSON),
+          attestation_object: resp.attestationObject ? bufToB64u(resp.attestationObject) : "",
+          public_key_spki: spki ? bufToB64u(spki) : "",
+          alg,
+          device_label: deviceLabel,
+        }),
+      });
+      renderPasskeyList(saved.credentials || []);
+      await refreshPasskeyStatus();
+      toast("Face ID / Touch ID Passkey registered ✓");
+    } catch (err) {
+      if (err?.name === "NotAllowedError") toast("Biometric registration cancelled");
+      else toast(`Passkey error: ${err.message || "Failed"}`);
+    }
+  }
+
+  async function unlockWithPasskey(onUnlocked) {
+    if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+      toast("Face ID / Passkey not supported in this browser");
+      return;
+    }
+    const errEl = $("login-error");
+    if (errEl) errEl.textContent = "";
+    try {
+      const optRes = await fetch("/api/auth/webauthn/login/options", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!optRes.ok) {
+        const j = await optRes.json().catch(() => ({}));
+        throw new Error(j.detail || "No Passkey registered yet");
+      }
+      const opts = await optRes.json();
+      const pk = opts.publicKey;
+      const publicKey = {
+        ...pk,
+        challenge: b64uToBuf(pk.challenge),
+        allowCredentials: (pk.allowCredentials || []).map((c) => ({ ...c, id: b64uToBuf(c.id) })),
+      };
+      const assertion = await navigator.credentials.get({ publicKey });
+      if (!assertion) throw new Error("Biometric unlock cancelled");
+      const resp = assertion.response;
+      const verRes = await fetch("/api/auth/webauthn/login/verify", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          challenge_token: opts.challenge_token,
+          credential_id: assertion.id || bufToB64u(assertion.rawId),
+          authenticator_data: bufToB64u(resp.authenticatorData),
+          client_data_json: bufToB64u(resp.clientDataJSON),
+          signature: bufToB64u(resp.signature),
+        }),
+      });
+      if (!verRes.ok) {
+        const j = await verRes.json().catch(() => ({}));
+        throw new Error(j.detail || "Biometric verification failed");
+      }
+      try { if (navigator.vibrate) navigator.vibrate(15); } catch (_) {}
+      await onUnlocked();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err?.name === "NotAllowedError" ? "Face ID cancelled — use password or try again." : (err.message || "Face ID failed");
+      }
+    }
   }
 
   function triggerMissionPop(btnSelector) {
@@ -185,12 +344,30 @@
     } catch (_) {}
   }
 
-  /* ---- Navigation ---- */
-  function switchTab(tab) {
+  /* ---- Navigation & Horizontal Swipe ---- */
+  const TAB_ORDER = ["dashboard", "plan", "gym", "assistant", "finance", "more"];
+
+  function switchTab(tab, swipeDir = "") {
+    if (!TAB_ORDER.includes(tab)) return;
+    const prevIdx = TAB_ORDER.indexOf(state.tab);
+    const nextIdx = TAB_ORDER.indexOf(tab);
+    let dirClass = "";
+    if (swipeDir === "left") dirClass = "slide-from-right";
+    else if (swipeDir === "right") dirClass = "slide-from-left";
+    else if (prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx) {
+      dirClass = nextIdx > prevIdx ? "slide-from-right" : "slide-from-left";
+    }
     state.tab = tab;
     const sectionId = tab === "gym" ? "tab-gym" : tab === "assistant" ? "tab-assistant" : `view-${tab}`;
     document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === sectionId));
+    document.querySelectorAll(".view").forEach((v) => {
+      v.classList.remove("active", "slide-from-right", "slide-from-left");
+      if (v.id === sectionId) {
+        void v.offsetWidth;
+        v.classList.add("active");
+        if (dirClass) v.classList.add(dirClass);
+      }
+    });
     if (tab === "plan" && state.planSub === "schedule") loadScheduleRange();
     if (tab === "more" && state.moreSub === "review") refreshMonthlyScorecard();
   }
@@ -4089,43 +4266,121 @@
       }
     }
 
-    // Auth
+    // Horizontal Finger-Swipe Tab Switching
+    (() => {
+      let sx = 0;
+      let sy = 0;
+      let st = 0;
+      let tracking = false;
+      const appEl = document.querySelector(".app-container");
+      if (!appEl) return;
+      appEl.addEventListener("touchstart", (e) => {
+        if (!e.touches || e.touches.length !== 1) { tracking = false; return; }
+        if (document.body.classList.contains("app-locked")) { tracking = false; return; }
+        if (document.querySelector(".modal-backdrop.open") || $("coach-drawer")?.classList.contains("open")) { tracking = false; return; }
+        const target = e.target;
+        if (target.closest("input, textarea, select, button, a, label, svg, .os-slider, .prog-chart-wrap, .hm-wrap, .hm-30-grid, .bar7-wrap, .cal-grid, .fin-donut-wrap, [data-no-swipe]")) {
+          tracking = false;
+          return;
+        }
+        // Check if inside a horizontally scrollable element
+        let cur = target;
+        while (cur && cur !== appEl) {
+          if (cur.scrollWidth > cur.clientWidth + 8) {
+            const ov = getComputedStyle(cur).overflowX;
+            if (ov === "auto" || ov === "scroll") { tracking = false; return; }
+          }
+          cur = cur.parentElement;
+        }
+        sx = e.touches[0].clientX;
+        sy = e.touches[0].clientY;
+        st = Date.now();
+        tracking = true;
+      }, { passive: true });
+
+      appEl.addEventListener("touchend", (e) => {
+        if (!tracking || !e.changedTouches || !e.changedTouches.length) return;
+        tracking = false;
+        const dx = e.changedTouches[0].clientX - sx;
+        const dy = e.changedTouches[0].clientY - sy;
+        const dt = Date.now() - st;
+        if (dt > 550) return;
+        if (Math.abs(dx) < 62 || Math.abs(dx) < Math.abs(dy) * 1.45) return;
+        const idx = TAB_ORDER.indexOf(state.tab);
+        if (idx === -1) return;
+        if (dx < 0 && idx < TAB_ORDER.length - 1) {
+          switchTab(TAB_ORDER[idx + 1], "left");
+        } else if (dx > 0 && idx > 0) {
+          switchTab(TAB_ORDER[idx - 1], "right");
+        }
+      }, { passive: true });
+    })();
+
+    // Auth & Biometric Passkeys
+    async function completeUnlock() {
+      showGate(false);
+      await Promise.all([loadHealth(), loadSnapshot(), loadChat(), loadPasskeys()]);
+      handlePostAuthRoute();
+    }
+
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       $("login-error").textContent = "";
       try {
         await api("/api/auth/login", { method: "POST", body: JSON.stringify({ password: $("login-password").value }) });
         $("login-password").value = "";
-        showGate(false);
-        await Promise.all([loadHealth(), loadSnapshot(), loadChat()]);
-        handlePostAuthRoute();
+        await completeUnlock();
       } catch (err) {
         $("login-error").textContent = err.message;
       }
     });
-    $("lock-btn").addEventListener("click", async () => {
-      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
-      showGate(true);
+
+    $("faceid-login-btn")?.addEventListener("click", () => unlockWithPasskey(completeUnlock));
+    $("settings-passkey-reg-btn")?.addEventListener("click", registerBiometricPasskey);
+    $("more-passkey-reg-btn")?.addEventListener("click", registerBiometricPasskey);
+
+    document.addEventListener("click", async (e) => {
+      const delBtn = e.target.closest(".del-passkey-btn");
+      if (!delBtn) return;
+      const cid = delBtn.dataset.credId;
+      if (!cid) return;
+      try {
+        const res = await api(`/api/auth/webauthn/credentials/${encodeURIComponent(cid)}`, { method: "DELETE" });
+        renderPasskeyList(res.credentials || []);
+        await refreshPasskeyStatus();
+        toast("Passkey removed");
+      } catch (err) {
+        toast(err.message);
+      }
     });
+
+    async function lockNow() {
+      await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      state.data = null;
+      showGate(true);
+      toast("Locked 🔒");
+    }
+    $("lock-btn")?.addEventListener("click", lockNow);
+    $("more-lock-now-btn")?.addEventListener("click", lockNow);
     return handlePostAuthRoute;
   }
 
   async function boot() {
-    const handlePostAuthRoute = bindEvents();
+    bindEvents();
     ensureServiceWorker();
-    await loadHealth();
-    try {
-      const me = await api("/api/auth/me");
-      if (me.authenticated) {
-        showGate(false);
-        await Promise.all([loadSnapshot(), loadChat()]);
-        handlePostAuthRoute();
-      } else {
-        showGate(true);
-      }
-    } catch (_) {
-      showGate(true);
+    const splash = $("boot-splash");
+    // Always enforce fresh-launch lock on page/app open (clear any prior session cookie)
+    document.body.classList.add("app-locked");
+    await Promise.all([
+      fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" }).catch(() => {}),
+      refreshPasskeyStatus().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 780)),
+    ]);
+    if (splash) {
+      splash.classList.add("fade-out");
+      setTimeout(() => splash.remove(), 340);
     }
+    showGate(true);
   }
 
   boot();
