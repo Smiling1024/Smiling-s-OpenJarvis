@@ -52,6 +52,7 @@ from db import (
     delete_webauthn_credential,
     ensure_vapid_keys,
     get_active_email_alerts,
+    get_auto_tick_rules,
     get_chat_history,
     get_conn,
     get_exercise_progression,
@@ -240,6 +241,7 @@ async def auth_gate(request: Request, call_next):
         "/api/auth/webauthn/login/options",
         "/api/auth/webauthn/login/verify",
         "/api/companion-text",
+        "/api/integrations/ingest",
         "/api/ms-graph/oauth/callback",
         "/api/widget-summary",
     }
@@ -502,8 +504,9 @@ class GoalsSettingsUpdate(BaseModel):
 
 class ChatRequest(BaseModel):
     date: str | None = None
-    message: str = Field(min_length=1, max_length=1200)
+    message: str = Field(default="", max_length=12000)
     room: Literal["coach", "reader", "planner"] = "coach"
+    image_data: str = Field(default="", max_length=2500000)
 
 
 class LoginRequest(BaseModel):
@@ -2060,6 +2063,411 @@ async def api_companion_text(
     return {"ok": True, "capture": cap}
 
 
+@app.post("/api/integrations/ingest")
+async def api_integrations_ingest(
+    request: Request,
+    response: Response,
+    token: str = Query(default=""),
+) -> dict[str, Any]:
+    """Universal Apple Shortcuts / Automation JSON ingest webhook (02:00 AM HKT rollover)."""
+    supplied = (token or request.headers.get("x-companion-token") or request.headers.get("x-jarvis-token") or "").strip()
+    cookie_tok = request.cookies.get(COOKIE_NAME)
+    with get_conn() as conn:
+        raw_cfg = get_sentinel_config_raw(conn)
+    expected_tok = (raw_cfg.get("companion_token") or os.environ.get("COMPANION_TOKEN") or "你的專屬密鑰").strip()
+    valid_token = bool(supplied) and (
+        hmac.compare_digest(supplied.encode("utf-8"), expected_tok.encode("utf-8"))
+        or hmac.compare_digest(supplied.encode("utf-8"), APP_PASSWORD.encode("utf-8"))
+        or (bool(JARVIS_TOKEN) and hmac.compare_digest(supplied.encode("utf-8"), JARVIS_TOKEN.encode("utf-8")))
+    )
+    if not valid_token and not _verify_session_token(cookie_tok):
+        raise HTTPException(status_code=401, detail="Invalid ingest token")
+
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object payload")
+
+    ingest_type = str(data.get("type") or "").strip().lower()
+    if not ingest_type:
+        raise HTTPException(status_code=400, detail="Missing 'type' field (expense, health, study, habit)")
+
+    ds = validate_date(str(data.get("date") or "").strip() or None)
+    applied: list[str] = []
+
+    with get_conn() as conn:
+        if ingest_type in ("expense", "income", "savings"):
+            try:
+                amount = round(float(data.get("amount") or 0), 2)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid numeric amount") from exc
+            if amount <= 0:
+                raise HTTPException(status_code=400, detail="Amount must be greater than 0")
+            note = str(data.get("note") or data.get("merchant") or "Shortcut Log").strip()
+            cat_name_in = str(data.get("category") or data.get("category_name") or "").strip()
+            cat_id_in = data.get("category_id")
+            cat_kind = "income" if ingest_type == "income" else "expense"
+            cid, cname, ccolor = None, "", "#7A98B3"
+            if cat_id_in is not None:
+                cid, cname, ccolor = _resolve_fin_cat(conn, ingest_type, int(cat_id_in))
+            elif cat_name_in:
+                crow = conn.execute(
+                    "SELECT id, name, color FROM finance_categories WHERE kind = ? AND LOWER(TRIM(name)) = LOWER(?) LIMIT 1",
+                    (cat_kind, cat_name_in),
+                ).fetchone()
+                if not crow:
+                    crow = conn.execute(
+                        "SELECT id, name, color FROM finance_categories WHERE kind = ? AND LOWER(name) LIKE ? ORDER BY id ASC LIMIT 1",
+                        (cat_kind, f"%{cat_name_in.lower()}%"),
+                    ).fetchone()
+                if crow:
+                    cid, cname, ccolor = int(crow["id"]), crow["name"], crow["color"]
+            if not cname:
+                cid, cname, ccolor = _resolve_fin_cat(conn, ingest_type, None)
+            conn.execute(
+                """
+                INSERT INTO finance_transactions (date, tx_type, category_id, category_name, category_color, amount, note)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (ds, ingest_type, cid, cname, ccolor, amount, note),
+            )
+            applied.append(f"{ingest_type}: {cname} ${amount:.2f} ({note})")
+
+        elif ingest_type == "health":
+            has_checkin_fields = any(
+                data.get(k) is not None for k in ("steps", "active_kcal", "sleep_hours", "sleep_quality", "mood", "energy")
+            )
+            if has_checkin_fields:
+                cur_ci = conn.execute(
+                    "SELECT mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal FROM checkins WHERE date = ?",
+                    (ds,),
+                ).fetchone()
+                mood = int(data["mood"]) if data.get("mood") is not None else int(cur_ci["mood"] if cur_ci else 7)
+                energy = int(data["energy"]) if data.get("energy") is not None else int(cur_ci["energy"] if cur_ci else 7)
+                sleep_h = round(float(data["sleep_hours"]), 1) if data.get("sleep_hours") is not None else float(cur_ci["sleep_hours"] if cur_ci else 7.5)
+                sleep_q = int(data["sleep_quality"]) if data.get("sleep_quality") is not None else int(cur_ci["sleep_quality"] if cur_ci else 7)
+                steps = max(0, int(float(data["steps"]))) if data.get("steps") is not None else int(cur_ci["steps"] if cur_ci else 0)
+                active_kcal = max(0, int(float(data["active_kcal"]))) if data.get("active_kcal") is not None else int(cur_ci["active_kcal"] if cur_ci else 0)
+                journal = str(data.get("journal") if data.get("journal") is not None else (cur_ci["journal"] if cur_ci else "")).strip()
+                conn.execute(
+                    """
+                    INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    ON CONFLICT(date) DO UPDATE SET
+                        mood = excluded.mood,
+                        energy = excluded.energy,
+                        sleep_hours = excluded.sleep_hours,
+                        sleep_quality = excluded.sleep_quality,
+                        journal = excluded.journal,
+                        steps = excluded.steps,
+                        active_kcal = excluded.active_kcal,
+                        updated_at = datetime('now')
+                    """,
+                    (ds, max(1, min(10, mood)), max(1, min(10, energy)), max(0.0, min(24.0, sleep_h)), max(1, min(10, sleep_q)), journal, steps, active_kcal),
+                )
+                applied.append(f"health checkin ({steps} steps, {active_kcal} active kcal, {sleep_h}h sleep)")
+
+            has_macros = any(data.get(k) is not None for k in ("calories", "protein_g", "carbs_g", "fat_g"))
+            if has_macros:
+                cals = max(0, int(float(data.get("calories") or 0)))
+                prot = round(max(0.0, float(data.get("protein_g") or 0.0)), 1)
+                carbs = round(max(0.0, float(data.get("carbs_g") or 0.0)), 1)
+                fat = round(max(0.0, float(data.get("fat_g") or 0.0)), 1)
+                custom_food = str(data.get("food_name") or data.get("name") or "").strip()
+                sync_label = custom_food or "Apple Health / CaloMei Sync"
+                meal = str(data.get("meal") or "snack").strip().lower()
+                if meal not in ("breakfast", "lunch", "dinner", "snack"):
+                    meal = "snack"
+                append_mode = bool(data.get("append")) or bool(custom_food)
+                existing_sync = None if append_mode else conn.execute(
+                    "SELECT id FROM nutrition_logs WHERE date = ? AND name = ? ORDER BY id DESC LIMIT 1",
+                    (ds, sync_label),
+                ).fetchone()
+                if existing_sync:
+                    conn.execute(
+                        "UPDATE nutrition_logs SET calories = ?, protein_g = ?, carbs_g = ?, fat_g = ? WHERE id = ?",
+                        (cals, prot, carbs, fat, int(existing_sync["id"])),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO nutrition_logs (date, name, meal, calories, protein_g, carbs_g, fat_g) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (ds, sync_label, meal, cals, prot, carbs, fat),
+                    )
+                applied.append(f"macros ({cals} kcal, {prot}g protein)")
+
+            if data.get("water_ml") is not None and int(float(data.get("water_ml") or 0)) > 0:
+                wml = int(float(data["water_ml"]))
+                conn.execute("INSERT INTO water_logs (date, amount_ml) VALUES (?, ?)", (ds, wml))
+                applied.append(f"water +{wml}ml")
+
+            if data.get("weight_kg") is not None and float(data.get("weight_kg") or 0) > 20:
+                wkg = round(float(data["weight_kg"]), 1)
+                conn.execute(
+                    """
+                    INSERT INTO body_weight_logs (date, weight_kg, updated_at) VALUES (?, ?, datetime('now'))
+                    ON CONFLICT(date) DO UPDATE SET weight_kg = excluded.weight_kg, updated_at = datetime('now')
+                    """,
+                    (ds, wkg),
+                )
+                applied.append(f"weight {wkg}kg")
+
+        elif ingest_type == "study":
+            mins = data.get("minutes") if data.get("minutes") is not None else data.get("duration_min")
+            if mins is None and data.get("hours") is not None:
+                mins = float(data["hours"]) * 60.0
+            duration_min = max(1, int(round(float(mins or 0))))
+            subject = str(data.get("subject") or "LearnKata").strip() or "LearnKata"
+            focus = max(1, min(10, int(data.get("focus_rating") or 8)))
+            notes = str(data.get("notes") or "Automated Shortcut log").strip()
+            conn.execute(
+                "INSERT INTO study_logs (date, subject, duration_min, focus_rating, notes) VALUES (?, ?, ?, ?, ?)",
+                (ds, subject, duration_min, focus, notes),
+            )
+            applied.append(f"study {subject} ({duration_min} min)")
+
+        elif ingest_type == "habit":
+            h_id = data.get("habit_id")
+            h_name = str(data.get("name") or data.get("title") or data.get("habit") or "").strip()
+            row = None
+            if h_id is not None:
+                row = conn.execute("SELECT id, title FROM habits WHERE id = ? AND active = 1", (int(h_id),)).fetchone()
+            elif h_name:
+                row = conn.execute(
+                    "SELECT id, title FROM habits WHERE active = 1 AND LOWER(TRIM(title)) = LOWER(?) LIMIT 1",
+                    (h_name,),
+                ).fetchone()
+                if not row:
+                    row = conn.execute(
+                        "SELECT id, title FROM habits WHERE active = 1 AND LOWER(title) LIKE ? ORDER BY sort_order ASC, id ASC LIMIT 1",
+                        (f"%{h_name.lower()}%",),
+                    ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail=f"Matching active routine not found for '{h_name or h_id}'")
+            completed = True if data.get("completed") is None else bool(data.get("completed"))
+            mode = str(data.get("mode") or "full").strip().lower()
+            if mode not in ("full", "bare_minimum"):
+                mode = "full"
+            if completed:
+                conn.execute(
+                    """
+                    INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
+                    ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+                    """,
+                    (int(row["id"]), ds, mode),
+                )
+            else:
+                conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (int(row["id"]), ds))
+            applied.append(f"habit '{row['title']}' -> {'done' if completed else 'unchecked'}")
+
+        else:
+            raise HTTPException(status_code=400, detail=f"Unsupported ingest type '{ingest_type}'")
+
+        auto_ticked, push_jobs = _evaluate_auto_tick_rules(conn, ds)
+        ver = bump_sync_version(conn)
+
+    push_sent_total = 0
+    for pj in push_jobs:
+        try:
+            sent_cnt, _, _ = send_web_push_to_all(
+                pj["title"],
+                pj["body"],
+                url="/",
+                tag=pj["tag"],
+            )
+            push_sent_total += int(sent_cnt or 0)
+        except Exception:
+            pass
+
+    response.headers["X-Sync-Version"] = ver
+    return {
+        "ok": True,
+        "type": ingest_type,
+        "date": ds,
+        "applied": applied,
+        "auto_ticked": auto_ticked,
+        "push_sent": push_sent_total,
+        "version": ver,
+    }
+
+
+def _evaluate_auto_tick_rules(conn: Any, ds: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Evaluate active auto_tick_rules for logical date `ds`, tick newly met habits, and queue unique daily push reports."""
+    rules = conn.execute(
+        """
+        SELECT r.id, r.metric, r.threshold, r.habit_id, r.enabled, r.last_notified_date,
+               h.title AS habit_title
+        FROM auto_tick_rules r
+        JOIN habits h ON h.id = r.habit_id AND h.active = 1
+        WHERE r.enabled = 1
+        ORDER BY r.id ASC
+        """
+    ).fetchall()
+    if not rules:
+        return [], []
+
+    ci_row = conn.execute("SELECT steps, active_kcal FROM checkins WHERE date = ?", (ds,)).fetchone()
+    steps = int(ci_row["steps"] or 0) if ci_row else 0
+    study_row = conn.execute(
+        "SELECT COALESCE(SUM(duration_min), 0) AS smin FROM study_logs WHERE date = ?", (ds,)
+    ).fetchone()
+    study_min = int(study_row["smin"] or 0) if study_row else 0
+    nut_row = conn.execute(
+        "SELECT COALESCE(SUM(calories), 0) AS cals, COALESCE(SUM(protein_g), 0) AS prot FROM nutrition_logs WHERE date = ?",
+        (ds,),
+    ).fetchone()
+    total_cal = int(nut_row["cals"] or 0) if nut_row else 0
+    total_prot = float(nut_row["prot"] or 0.0) if nut_row else 0.0
+
+    ticked: list[dict[str, Any]] = []
+    push_jobs: list[dict[str, str]] = []
+
+    for rr in rules:
+        r = dict(rr)
+        metric = str(r["metric"] or "").strip()
+        thresh = float(r["threshold"] or 0.0)
+        hid = int(r["habit_id"])
+        htitle = str(r["habit_title"] or "Routine")
+        met = False
+        val_txt = ""
+        if metric == "steps":
+            met = steps >= thresh
+            val_txt = f"{steps:,} steps"
+        elif metric == "study_min":
+            met = study_min >= thresh
+            val_txt = f"{study_min} min study"
+        elif metric == "protein_g":
+            met = total_prot >= thresh
+            val_txt = f"{round(total_prot, 1):g}g protein"
+        elif metric == "calories_under":
+            met = total_cal > 0 and total_cal <= thresh
+            val_txt = f"{total_cal:,} kcal (≤ {int(round(thresh)):,} kcal)"
+
+        if not met:
+            continue
+
+        hl = conn.execute(
+            "SELECT completed FROM habit_logs WHERE habit_id = ? AND date = ?", (hid, ds)
+        ).fetchone()
+        already_done = bool(hl and hl["completed"])
+        if already_done:
+            continue
+
+        conn.execute(
+            """
+            INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, 'full')
+            ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
+            """,
+            (hid, ds),
+        )
+        ticked.append({
+            "rule_id": int(r["id"]),
+            "habit_id": hid,
+            "habit_title": htitle,
+            "metric": metric,
+            "value_text": val_txt,
+        })
+
+        if str(r.get("last_notified_date") or "") != ds:
+            conn.execute(
+                "UPDATE auto_tick_rules SET last_notified_date = ? WHERE id = ?",
+                (ds, int(r["id"])),
+            )
+            push_jobs.append({
+                "title": "✅ Goal Hit: Routine Auto-Ticked",
+                "body": f"✅ Goal Hit: {val_txt} logged! Your '{htitle}' routine has been automatically ticked.",
+                "tag": f"autotick-{r['id']}-{ds}",
+            })
+
+    return ticked, push_jobs
+
+
+class AutoTickRuleCreate(BaseModel):
+    metric: Literal["steps", "study_min", "protein_g", "calories_under"]
+    threshold: float = Field(gt=0, le=500000)
+    habit_id: int = Field(ge=1)
+    enabled: bool = True
+
+
+class AutoTickRulePatch(BaseModel):
+    enabled: bool | None = None
+    threshold: float | None = Field(default=None, gt=0, le=500000)
+    habit_id: int | None = Field(default=None, ge=1)
+
+
+@app.get("/api/integrations/auto-tick-rules")
+def list_auto_tick_rules_api() -> dict[str, Any]:
+    with get_conn() as conn:
+        return {"ok": True, "rules": get_auto_tick_rules(conn)}
+
+
+@app.post("/api/integrations/auto-tick-rules")
+def create_auto_tick_rule_api(
+    payload: AutoTickRuleCreate,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        hrow = conn.execute("SELECT id, title FROM habits WHERE id = ? AND active = 1", (payload.habit_id,)).fetchone()
+        if hrow is None:
+            raise HTTPException(status_code=404, detail="Routine not found")
+        cur = conn.execute(
+            "INSERT INTO auto_tick_rules (metric, threshold, habit_id, enabled) VALUES (?, ?, ?, ?)",
+            (payload.metric, round(float(payload.threshold), 1), payload.habit_id, 1 if payload.enabled else 0),
+        )
+        new_id = int(cur.lastrowid) if cur.lastrowid else 0
+        rules = get_auto_tick_rules(conn)
+        rule = next((r for r in rules if int(r["id"]) == new_id), None)
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "rule": rule, "version": ver}
+    return {"ok": True, "rule": rule, "rules": rules, "version": ver}
+
+
+@app.patch("/api/integrations/auto-tick-rules/{rule_id}")
+def patch_auto_tick_rule_api(
+    rule_id: int,
+    payload: AutoTickRulePatch,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM auto_tick_rules WHERE id = ?", (rule_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Auto-Tick rule not found")
+        enabled = (1 if payload.enabled else 0) if payload.enabled is not None else int(row["enabled"])
+        thresh = round(float(payload.threshold), 1) if payload.threshold is not None else float(row["threshold"])
+        hid = int(payload.habit_id) if payload.habit_id is not None else int(row["habit_id"])
+        conn.execute(
+            "UPDATE auto_tick_rules SET enabled = ?, threshold = ?, habit_id = ? WHERE id = ?",
+            (enabled, thresh, hid, rule_id),
+        )
+        rules = get_auto_tick_rules(conn)
+        rule = next((r for r in rules if int(r["id"]) == rule_id), None)
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "rule": rule, "version": ver}
+    return {"ok": True, "rule": rule, "rules": rules, "version": ver}
+
+
+@app.delete("/api/integrations/auto-tick-rules/{rule_id}")
+def delete_auto_tick_rule_api(
+    rule_id: int,
+    response: Response,
+    lite: bool = Query(default=False),
+) -> dict[str, Any]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM auto_tick_rules WHERE id = ?", (rule_id,))
+        ver = bump_sync_version(conn)
+    response.headers["X-Sync-Version"] = ver
+    if lite:
+        return {"ok": True, "id": rule_id, "version": ver}
+    return {"ok": True, "id": rule_id, "version": ver}
+
+
 @app.get("/api/companion-latest")
 def api_companion_latest() -> dict[str, Any]:
     with get_conn() as conn:
@@ -2793,10 +3201,16 @@ async def send_chat(payload: ChatRequest) -> dict[str, Any]:
     ds = validate_date(payload.date)
     room = payload.room
     user_text = payload.message.strip()
-    user_msg = save_chat_message(ds, "user", user_text, [], room=room)
+    img_data = (payload.image_data or "").strip()
+    if img_data and not img_data.startswith("data:image/"):
+        raise HTTPException(status_code=400, detail="Invalid image_data URL")
+    if not user_text and not img_data:
+        raise HTTPException(status_code=400, detail="Message or image attachment is required")
+    display_text = user_text or "Analyze this screenshot / photo."
+    user_msg = save_chat_message(ds, "user", display_text, [], room=room, image_data=img_data)
 
     try:
-        reply, applied = await asyncio.to_thread(call_openjarvis_coach, user_text, ds, room)
+        reply, applied = await asyncio.to_thread(call_openjarvis_coach, display_text, ds, room, img_data)
     except Exception as exc:  # noqa: BLE001
         err_text = f"OpenRouter / Coach Error: {exc}"
         assistant_msg = save_chat_message(ds, "assistant", err_text, [], room=room)

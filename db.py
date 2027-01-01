@@ -57,6 +57,7 @@ _SERIAL_TABLES = {
     "watched_sites",
     "companion_captures",
     "webauthn_credentials",
+    "auto_tick_rules",
 }
 
 _PG_NOW_EXPR = "to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
@@ -428,6 +429,8 @@ def init_db(today_str: str | None = None) -> None:
                 sleep_hours REAL NOT NULL DEFAULT 7.5,
                 sleep_quality INTEGER NOT NULL DEFAULT 7,
                 journal TEXT NOT NULL DEFAULT '',
+                steps INTEGER NOT NULL DEFAULT 0,
+                active_kcal INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -458,6 +461,7 @@ def init_db(today_str: str | None = None) -> None:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 actions_json TEXT DEFAULT '[]',
+                image_data TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
@@ -667,6 +671,16 @@ def init_db(today_str: str | None = None) -> None:
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
 
+            CREATE TABLE IF NOT EXISTS auto_tick_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                metric TEXT NOT NULL,
+                threshold REAL NOT NULL,
+                habit_id INTEGER NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_notified_date TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_date ON tasks(date);
             CREATE INDEX IF NOT EXISTS idx_habit_logs_date ON habit_logs(date);
             CREATE INDEX IF NOT EXISTS idx_workouts_date ON workouts(date);
@@ -704,6 +718,9 @@ def init_db(today_str: str | None = None) -> None:
         _ensure_column(conn, "monthly_reviews", "section_grades_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "email_alerts", "push_sent", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "chat_messages", "room", "TEXT NOT NULL DEFAULT 'coach'")
+        _ensure_column(conn, "chat_messages", "image_data", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "checkins", "steps", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "checkins", "active_kcal", "INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_date_room ON chat_messages(date, room)")
 
         # Default goals, rest, sentinel & web push settings
@@ -1813,7 +1830,7 @@ def get_workout_templates(conn: sqlite3.Connection | None = None) -> list[dict[s
 
 def get_checkin_dict(conn: sqlite3.Connection, date_str: str) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT date, mood, energy, sleep_hours, sleep_quality, journal, updated_at FROM checkins WHERE date = ?",
+        "SELECT date, mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal, updated_at FROM checkins WHERE date = ?",
         (date_str,),
     ).fetchone()
     if row:
@@ -1825,6 +1842,8 @@ def get_checkin_dict(conn: sqlite3.Connection, date_str: str) -> dict[str, Any]:
         "sleep_hours": 7.5,
         "sleep_quality": 7,
         "journal": "",
+        "steps": 0,
+        "active_kcal": 0,
         "updated_at": "",
         "is_default": True,
     }
@@ -2199,6 +2218,8 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
                 "water_ml": total_water_ml,
                 "workout_volume_kg": round(total_volume, 1),
                 "workout_sets": total_sets,
+                "steps": int(checkin.get("steps") or 0),
+                "active_kcal": int(checkin.get("active_kcal") or 0),
                 "goals_active": len(goals),
                 "body_weight_kg": body_weight["weight_kg"] if body_weight else None,
                 "study_min": study_min,
@@ -2235,9 +2256,28 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             "sentinel": get_sentinel_state(conn),
             "email_alerts": get_active_email_alerts(conn),
             "watched_sites": get_watched_sites(conn),
+            "auto_tick_rules": get_auto_tick_rules(conn),
             "latest_companion": get_latest_companion_capture(conn),
             "sync_version": get_sync_version(conn),
         }
+
+
+def get_auto_tick_rules(conn: Any) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT r.id, r.metric, r.threshold, r.habit_id, r.enabled, r.last_notified_date, r.created_at,
+               COALESCE(h.title, '') AS habit_title
+        FROM auto_tick_rules r
+        LEFT JOIN habits h ON h.id = r.habit_id
+        ORDER BY r.id ASC
+        """
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["enabled"] = bool(item.get("enabled"))
+        out.append(item)
+    return out
 
 
 def get_progress(range_key: str, end_date_str: str) -> dict[str, Any]:
@@ -2343,7 +2383,7 @@ def get_chat_history(date_str: str, room: str = "coach", limit: int = 40) -> lis
     rname = _norm_chat_room(room)
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, date, room, role, content, actions_json, created_at FROM chat_messages WHERE date = ? AND room = ? ORDER BY id ASC LIMIT ?",
+            "SELECT id, date, room, role, content, actions_json, image_data, created_at FROM chat_messages WHERE date = ? AND room = ? ORDER BY id ASC LIMIT ?",
             (date_str, rname, limit),
         ).fetchall()
         out = []
@@ -2353,23 +2393,32 @@ def get_chat_history(date_str: str, room: str = "coach", limit: int = 40) -> lis
                 item["actions"] = json.loads(item.pop("actions_json") or "[]")
             except json.JSONDecodeError:
                 item["actions"] = []
+            item["image_data"] = str(item.get("image_data") or "")
             out.append(item)
         return out
 
 
 def save_chat_message(
-    date_str: str, role: str, content: str, actions: list[dict[str, Any]] | None = None, room: str = "coach"
+    date_str: str,
+    role: str,
+    content: str,
+    actions: list[dict[str, Any]] | None = None,
+    room: str = "coach",
+    image_data: str = "",
 ) -> dict[str, Any]:
     rname = _norm_chat_room(room)
+    clean_img = (image_data or "").strip()
+    if clean_img and not clean_img.startswith("data:image/"):
+        clean_img = ""
     with get_conn() as conn:
         actions_list = actions or []
         cur = conn.execute(
-            "INSERT INTO chat_messages (date, room, role, content, actions_json) VALUES (?, ?, ?, ?, ?)",
-            (date_str, rname, role, content, json.dumps(actions_list, ensure_ascii=False)),
+            "INSERT INTO chat_messages (date, room, role, content, actions_json, image_data) VALUES (?, ?, ?, ?, ?, ?)",
+            (date_str, rname, role, content, json.dumps(actions_list, ensure_ascii=False), clean_img),
         )
         msg_id = int(cur.lastrowid)
         row = conn.execute(
-            "SELECT id, date, room, role, content, created_at FROM chat_messages WHERE id = ?",
+            "SELECT id, date, room, role, content, image_data, created_at FROM chat_messages WHERE id = ?",
             (msg_id,),
         ).fetchone()
         item = dict(row)
@@ -3796,6 +3845,7 @@ def wipe_all_user_data(conn: Any) -> str:
         "seen_emails",
         "watched_sites",
         "companion_captures",
+        "auto_tick_rules",
     )
     for tbl in tables:
         conn.execute(f"DELETE FROM {tbl}")
