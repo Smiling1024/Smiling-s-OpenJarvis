@@ -60,7 +60,7 @@ from db import (
     get_schedule_range,
     get_sentinel_config_raw,
     get_sentinel_state,
-    get_today_snapshot,
+    get_today_snapshot as _raw_get_today_snapshot,
     get_watched_sites,
     infer_habit_log_category,
     init_db,
@@ -68,6 +68,103 @@ from db import (
     save_companion_capture,
     search_lapse_lessons,
 )
+
+_PACE_GRADE_SCORES = {
+    "A+": 12, "A": 11, "A-": 10,
+    "B+": 9, "B": 8, "B-": 7,
+    "C+": 6, "C": 5, "C-": 4,
+    "D": 2, "F": 1,
+}
+
+
+def _pace_ratio_to_grade(ratio: float, has_data: bool, a_plus_cutoff: float = 1.00) -> str:
+    if not has_data or ratio <= 0:
+        return "F"
+    if ratio >= a_plus_cutoff:
+        return "A+"
+    if ratio >= 0.92:
+        return "A"
+    if ratio >= 0.85:
+        return "A-"
+    if ratio >= 0.80:
+        return "B+"
+    if ratio >= 0.74:
+        return "B"
+    if ratio >= 0.68:
+        return "B-"
+    if ratio >= 0.60:
+        return "C+"
+    if ratio >= 0.50:
+        return "C"
+    if ratio >= 0.40:
+        return "C-"
+    if ratio >= 0.20:
+        return "D"
+    return "F"
+
+
+def _apply_pace_adjusted_grading(sc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Evaluate pace-to-date (actual_logged / pro_rata_target_so_far) while keeping full-month A targets & gaps."""
+    if not isinstance(sc, dict):
+        return sc
+    cats = sc.get("categories")
+    if not isinstance(cats, list) or not cats:
+        return sc
+
+    days_elapsed = max(1, int(sc.get("days_elapsed") or 1))
+    days_in_month = max(1, int(sc.get("days_in_month") or 30))
+    metrics = sc.get("metrics") or {}
+
+    for cat in cats:
+        key = cat.get("key")
+        actual = float(cat.get("current") or 0.0)
+        target_a = max(0.1, float(cat.get("target_a") or 1.0))
+
+        if key in ("study", "gym", "nutrition"):
+            pro_rata = target_a * (days_elapsed / days_in_month)
+            pace_ratio = actual / max(0.001, pro_rata)
+            cat["pro_rata_target"] = round(pro_rata, 2)
+            cat["pace_pct"] = min(200, round(pace_ratio * 100))
+            cat["grade"] = _pace_ratio_to_grade(pace_ratio, actual > 0, a_plus_cutoff=1.00)
+        elif key == "habits":
+            hab_m = metrics.get("habits") or {}
+            has_data = int(hab_m.get("done_checks") or 0) > 0
+            ratio = actual / target_a
+            cat["pace_pct"] = min(200, round(ratio * 100)) if has_data else 0
+            cat["grade"] = _pace_ratio_to_grade(ratio, has_data, a_plus_cutoff=1.05)
+        elif key == "finance":
+            fin_m = metrics.get("finance") or {}
+            has_data = float(fin_m.get("month_income") or 0.0) > 0 and float(fin_m.get("month_savings") or 0.0) > 0
+            ratio = actual / target_a
+            cat["pace_pct"] = min(200, round(ratio * 100)) if has_data else 0
+            cat["grade"] = _pace_ratio_to_grade(ratio, has_data, a_plus_cutoff=1.05)
+        elif key == "wellbeing":
+            wb_m = metrics.get("wellbeing") or {}
+            has_data = int(wb_m.get("days_logged") or 0) > 0
+            sl = float(wb_m.get("avg_sleep_hours") or 0.0)
+            mo = float(wb_m.get("avg_mood") or 0.0)
+            mo_a = 7.5
+            try:
+                prog = str(cat.get("progress_text") or "")
+                if "vs" in prog and "/" in prog:
+                    mo_a = max(4.0, float(prog.split("vs")[-1].split("·")[-1].split("/")[0].strip()))
+            except (ValueError, IndexError):
+                mo_a = 7.5
+            wb_ratio = (0.55 * (sl / max(4.0, target_a)) + 0.45 * (mo / mo_a)) if has_data else 0.0
+            cat["pace_pct"] = min(200, round(wb_ratio * 100)) if has_data else 0
+            cat["grade"] = _pace_ratio_to_grade(wb_ratio, has_data, a_plus_cutoff=1.04)
+
+    avg_score = sum(_PACE_GRADE_SCORES.get(c.get("grade", "F"), 1) for c in cats) / len(cats)
+    sc["overall_grade"] = min(_PACE_GRADE_SCORES.items(), key=lambda kv: abs(kv[1] - avg_score))[0]
+    return sc
+
+
+def get_today_snapshot(date_str: str) -> dict[str, Any]:
+    snap = _raw_get_today_snapshot(date_str)
+    if isinstance(snap, dict) and snap.get("monthly_scorecard"):
+        _apply_pace_adjusted_grading(snap["monthly_scorecard"])
+    return snap
+
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -888,6 +985,7 @@ def monthly_scorecard_live(date_param: str | None = Query(default=None, alias="d
     with get_conn() as conn:
         bm = get_locked_monthly_benchmark(conn, ds[:7])
         sc = compute_live_monthly_scorecard(conn, ds, benchmark=bm)
+    _apply_pace_adjusted_grading(sc)
     return {"ok": True, "monthly_benchmark": bm, "monthly_scorecard": sc}
 
 
@@ -898,6 +996,7 @@ async def monthly_benchmarks_calibrate(date_param: str | None = Query(default=No
         bm = await asyncio.to_thread(calibrate_and_lock_monthly_benchmarks, ds)
     with get_conn() as conn:
         sc = compute_live_monthly_scorecard(conn, ds, benchmark=bm)
+    _apply_pace_adjusted_grading(sc)
     return {"ok": True, "monthly_benchmark": bm, "monthly_scorecard": sc}
 
 
@@ -909,6 +1008,19 @@ async def monthly_review_generate(date_param: str | None = Query(default=None, a
             review = await asyncio.to_thread(generate_monthly_review, ds)
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if isinstance(review, dict) and review.get("scorecard"):
+        sc = _apply_pace_adjusted_grading(review["scorecard"])
+        if sc:
+            review["overall_grade"] = sc["overall_grade"]
+            cmap = {c["key"]: c["grade"] for c in sc["categories"]}
+            review["section_grades"] = {
+                "gym": cmap.get("gym", "B"),
+                "nutrition": cmap.get("nutrition", "B"),
+                "habits": cmap.get("habits", "B"),
+                "study_practice": cmap.get("study", "B"),
+                "wellbeing": cmap.get("wellbeing", "B"),
+                "finance": cmap.get("finance", "B"),
+            }
     return {"ok": True, "monthly_review": review, "today": get_today_snapshot(ds)}
 
 
