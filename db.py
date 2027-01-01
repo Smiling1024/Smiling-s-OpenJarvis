@@ -449,6 +449,7 @@ def init_db(today_str: str | None = None) -> None:
             CREATE TABLE IF NOT EXISTS chat_messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 date TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT 'coach',
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 actions_json TEXT DEFAULT '[]',
@@ -678,6 +679,8 @@ def init_db(today_str: str | None = None) -> None:
         _ensure_column(conn, "monthly_reviews", "overall_grade", "TEXT NOT NULL DEFAULT 'B'")
         _ensure_column(conn, "monthly_reviews", "section_grades_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "email_alerts", "push_sent", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "chat_messages", "room", "TEXT NOT NULL DEFAULT 'coach'")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_date_room ON chat_messages(date, room)")
 
         # Default goals, rest, sentinel & web push settings
         for k, v in (
@@ -2343,11 +2346,20 @@ def get_progress(range_key: str, end_date_str: str) -> dict[str, Any]:
         }
 
 
-def get_chat_history(date_str: str, limit: int = 40) -> list[dict[str, Any]]:
+_CHAT_ROOMS = {"coach", "reader", "planner"}
+
+
+def _norm_chat_room(room: str | None) -> str:
+    r = (room or "coach").strip().lower()
+    return r if r in _CHAT_ROOMS else "coach"
+
+
+def get_chat_history(date_str: str, room: str = "coach", limit: int = 40) -> list[dict[str, Any]]:
+    rname = _norm_chat_room(room)
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT id, date, role, content, actions_json, created_at FROM chat_messages WHERE date = ? ORDER BY id ASC LIMIT ?",
-            (date_str, limit),
+            "SELECT id, date, room, role, content, actions_json, created_at FROM chat_messages WHERE date = ? AND room = ? ORDER BY id ASC LIMIT ?",
+            (date_str, rname, limit),
         ).fetchall()
         out = []
         for r in rows:
@@ -2361,17 +2373,18 @@ def get_chat_history(date_str: str, limit: int = 40) -> list[dict[str, Any]]:
 
 
 def save_chat_message(
-    date_str: str, role: str, content: str, actions: list[dict[str, Any]] | None = None
+    date_str: str, role: str, content: str, actions: list[dict[str, Any]] | None = None, room: str = "coach"
 ) -> dict[str, Any]:
+    rname = _norm_chat_room(room)
     with get_conn() as conn:
         actions_list = actions or []
         cur = conn.execute(
-            "INSERT INTO chat_messages (date, role, content, actions_json) VALUES (?, ?, ?, ?)",
-            (date_str, role, content, json.dumps(actions_list, ensure_ascii=False)),
+            "INSERT INTO chat_messages (date, room, role, content, actions_json) VALUES (?, ?, ?, ?, ?)",
+            (date_str, rname, role, content, json.dumps(actions_list, ensure_ascii=False)),
         )
         msg_id = int(cur.lastrowid)
         row = conn.execute(
-            "SELECT id, date, role, content, created_at FROM chat_messages WHERE id = ?",
+            "SELECT id, date, room, role, content, created_at FROM chat_messages WHERE id = ?",
             (msg_id,),
         ).fetchone()
         item = dict(row)

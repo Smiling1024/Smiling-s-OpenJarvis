@@ -53,7 +53,10 @@ def get_openjarvis_status() -> dict[str, Any]:
             model = m_mod.group(1)
     elif api_key:
         engine = "openrouter"
-        model = (os.environ.get("OPENROUTER_MODEL") or "openrouter/free").strip() or "openrouter/free"
+        model = "google/gemini-2.5-flash"
+    if api_key and model in ("unknown", "openrouter/free"):
+        engine = "openrouter"
+        model = "google/gemini-2.5-flash"
     return {
         "installed": installed or bool(api_key),
         "cli_installed": installed,
@@ -76,31 +79,114 @@ def _hkt_now_banner() -> str:
     )
 
 
-def _build_prompt(user_message: str, date_str: str, snapshot: dict[str, Any]) -> str:
+def _build_prompt(
+    user_message: str,
+    date_str: str,
+    snapshot: dict[str, Any],
+    room: str = "coach",
+    recent_history: list[dict[str, Any]] | None = None,
+) -> str:
     ci = snapshot["checkin"]
     summary = snapshot["summary"]
     settings = snapshot["settings"]
+    room_key = (room or "coach").strip().lower()
+    if room_key not in {"coach", "reader", "planner"}:
+        room_key = "coach"
 
+    hist_lines = []
+    for hm in (recent_history or [])[-5:]:
+        role_lbl = "User" if hm.get("role") == "user" else "Jarvis"
+        txt = str(hm.get("content") or "").strip().replace("\n", " ")[:240]
+        if txt:
+            hist_lines.append(f"{role_lbl}: {txt}")
+    hist_block = ("\nRecent room history:\n" + "\n".join(hist_lines) + "\n") if hist_lines else ""
+
+    if room_key == "reader":
+        comp = snapshot.get("latest_companion") or {}
+        shared_page = {
+            "title": (comp.get("title") or "No page loaded yet")[:160],
+            "url": (comp.get("url") or "")[:300],
+            "content": (comp.get("page_text") or "")[:6000],
+        }
+        ctx_reader = {
+            "date": date_str,
+            "state": f"mood {ci['mood']}/10, energy {ci['energy']}/10, sleep {ci['sleep_hours']}h",
+            "goals": [f"{g['title']} ({g['timeframe']})" for g in snapshot["goals"][:5]],
+            "shared_page": shared_page,
+        }
+        return f"""You are Jarvis Reader Copilot (Room: Reader). {_hkt_now_banner()}
+Focus strictly on summarizing, translating, critiquing, and answering questions about the user's shared Safari Page-Companion capture or pasted reading text, tailored to their live state and goals.
+Reply clearly in the SAME language as the user (EN or 繁體中文).
+State: {json.dumps(ctx_reader, ensure_ascii=False, separators=(",", ":"))}
+{hist_block}User: {user_message}
+
+Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
+If the user asks to turn takeaways into a task, emit add_task(title, date({date_str}), scheduled_time, duration_min, category); otherwise return actions:[]."""
+
+    if room_key == "planner":
+        pending_tasks = [
+            {
+                "id": t["id"],
+                "title": t["title"],
+                "time": t["scheduled_time"],
+                "dur": t["duration_min"],
+                "imp": t.get("importance", 5),
+                "deadline": t.get("deadline_date", ""),
+                "prog": t.get("progress_pct", 0),
+            }
+            for t in snapshot["tasks"]
+            if not t["completed"]
+        ][:12]
+        radar_compact = [
+            f"{r['title']}(urg {r.get('urgency_score')},dl:{r.get('deadline_date') or 'none'})"
+            for r in (snapshot.get("emergency_radar") or [])[:5]
+        ]
+        goals_compact = [
+            f"{g['id']}:{g['title']}[{g['timeframe']},{g['progress_pct']}%]"
+            for g in snapshot["goals"][:8]
+        ]
+        ctx_plan = {
+            "date": date_str,
+            "energy": ci["energy"],
+            "sleep_h": ci["sleep_hours"],
+            "pending_tasks": pending_tasks,
+            "priority_radar": radar_compact,
+            "goals": goals_compact,
+        }
+        return f"""You are Jarvis Strategic Planner (Room: Planner). {_hkt_now_banner()}
+Focus on Daily, Weekly, Monthly, Quarterly, and Annual scheduling, reprioritizing deadlines, breaking goals into milestones, and auto-inserting dated time-blocked tasks directly into Plan.
+Reply concisely in the SAME language as the user (EN or 繁體中文).
+State: {json.dumps(ctx_plan, ensure_ascii=False, separators=(",", ":"))}
+{hist_block}User: {user_message}
+
+Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
+Action shapes:
+- add_task: title, date({date_str} or YYYY-MM-DD), scheduled_time(HH:MM), duration_min, category(focus|fitness|nutrition|wellness|personal), importance(1-10), deadline_date, progress_pct
+- complete_task: task_id|title_match, completed
+- add_goal: title, category(fitness|wellness|learning|career|personal), timeframe(weekly|monthly|quarterly|annual), due_date, steps[]
+- add_goal_step: goal_id, title
+- complete_goal_step: step_id|title_match, completed
+When asked to plan a day or week, emit concrete dated add_task time-blocks. If pure Q&A return actions:[]."""
+
+    # Default: Coach Room (Habits, Gym, Nutrition, Wellbeing, Lapse Reflections, Quick Logs)
     pending_tasks = [
         f"{t['id']}:{t['title']}" + (f"@{t['scheduled_time']}" if t["scheduled_time"] else "")
         for t in snapshot["tasks"]
         if not t["completed"]
-    ][:8]
+    ][:6]
     habits_compact = [
         f"{h['id']}:{h['title']}({'done' if h['completed'] else 'todo'},{h['streak']}d)"
         for h in snapshot["habits"]
     ][:10]
-    goals_compact = [f"{g['id']}:{g['title']}" for g in snapshot["goals"]][:4]
-
     ctx: dict[str, Any] = {
         "date": date_str,
         "kcal": f"{summary['calories']}/{settings['calorie_goal']}",
+        "protein_g": f"{summary['protein_g']}/{settings['protein_goal']}",
         "water_ml": f"{summary['water_ml']}/{settings['water_goal_ml']}",
         "gym_kg": summary["workout_volume_kg"],
         "state": f"mood {ci['mood']}/10, energy {ci['energy']}/10, sleep {ci['sleep_hours']}h",
         "tasks_todo": pending_tasks,
         "habits": habits_compact,
-        "goals": goals_compact,
     }
     early = (snapshot.get("early_warnings") or [])[:2]
     lapsed = (snapshot.get("lapsed_items") or [])[:2]
@@ -110,18 +196,12 @@ def _build_prompt(user_message: str, date_str: str, snapshot: dict[str, Any]) ->
         ]
     elif lapsed:
         ctx["paused_14d"] = [f"{x['target_name']}({x['days_lapsed']}d)" for x in lapsed]
-    comp = snapshot.get("latest_companion")
-    if isinstance(comp, dict) and (comp.get("page_text") or comp.get("title")):
-        ctx["shared_page"] = {
-            "title": (comp.get("title") or "")[:120],
-            "url": (comp.get("url") or "")[:240],
-            "excerpt": (comp.get("page_text") or "")[:1400],
-        }
 
-    return f"""You are LifeRebuild AI Coach. {_hkt_now_banner()}
+    return f"""You are LifeRebuild AI Coach (Room: Coach). {_hkt_now_banner()}
+Focus on personal habits, gym/nutrition coaching, lapse reflections, sleep/mood check-ins, and fast multi-module quick logging.
 Reply concisely in the SAME language as the user (EN or 繁體中文).
 State: {json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))}
-User: {user_message}
+{hist_block}User: {user_message}
 
 Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
 Action shapes (0+ items):
@@ -136,11 +216,8 @@ Action shapes (0+ items):
 - update_checkin: mood, energy, sleep_hours, sleep_quality, journal
 - add_study: subject, duration_min, focus_rating, notes
 - add_practice: skill_name, duration_min, metric_value, metric_unit, notes
-- add_goal: title, category, timeframe, due_date, steps[]
-- add_goal_step: goal_id, title
-- complete_goal_step: step_id|title_match, completed
 Example: User "drank 500ml water" -> {{"reply":"Logged 500ml water.","actions":[{{"type":"add_water","amount_ml":500}}]}}.
-Estimate macros if food has no exact kcal; convert L/cups/lbs; if planning week/day emit dated add_task slots; if pure Q&A return actions:[]."""
+Estimate macros if food has no exact kcal; convert L/cups/lbs; if pure Q&A return actions:[]."""
 
 
 def _extract_json(raw: str | None) -> dict[str, Any]:
@@ -631,6 +708,9 @@ def _post_openrouter_chat(
         return status, raw_text, {}
 
 
+_MODEL_SKIP_UNTIL: dict[str, float] = {}
+
+
 def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     api_key = _get_openrouter_api_key()
     if not api_key:
@@ -639,7 +719,10 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     env_model = (os.environ.get("OPENROUTER_MODEL") or "").strip()
     if env_model.startswith("openrouter/") and env_model != "openrouter/free" and env_model.count("/") >= 2:
         env_model = env_model[len("openrouter/") :]
-    primary_models = [m for m in dict.fromkeys([env_model, "openrouter/free"]) if m]
+    primary_models = ["google/gemini-2.5-flash"]
+    if env_model and env_model not in ("google/gemini-2.5-flash", "openrouter/free"):
+        primary_models.append(env_model)
+    primary_models.append("openrouter/free")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -650,6 +733,7 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     req_timeout = min(20.0, max(5.0, float(timeout)))
     errors: list[str] = []
     tried: set[str] = set()
+    now_mono = time.monotonic()
     try:
         import httpx  # type: ignore
     except ImportError:
@@ -657,6 +741,8 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
 
     def _try_model(model: str) -> str | None:
         if not model or model in tried:
+            return None
+        if model != "openrouter/free" and _MODEL_SKIP_UNTIL.get(model, 0.0) > now_mono:
             return None
         tried.add(model)
         try:
@@ -688,7 +774,13 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
             err_msg = f"OpenRouter HTTP {status} ({model}): {detail}"
             errors.append(err_msg)
             logger.warning("%s", err_msg)
-            if status in (401, 403):
+            # 402 (credits exhausted) or credit-related 403/429 should automatically fall back to openrouter/free
+            is_credit_or_limit = status == 402 or any(
+                k in detail.lower() for k in ("credit", "quota", "limit", "afford", "balance", "budget", "payment")
+            )
+            if status in (402, 404):
+                _MODEL_SKIP_UNTIL[model] = now_mono + 600.0
+            if status == 401 or (status == 403 and not is_credit_or_limit):
                 raise RuntimeError(err_msg)
         except RuntimeError:
             raise
@@ -763,10 +855,16 @@ def _run_jarvis(prompt: str, timeout: int = 15) -> str:
     raise RuntimeError(last_err or "OpenJarvis did not respond in time")
 
 
-def call_openjarvis_coach(user_message: str, date_str: str) -> tuple[str, list[dict[str, Any]]]:
-    """Invoke `jarvis ask`, parse structured JSON actions across all 5 modules, and apply them."""
+def call_openjarvis_coach(user_message: str, date_str: str, room: str = "coach") -> tuple[str, list[dict[str, Any]]]:
+    """Invoke OpenJarvis in the target room (coach, reader, planner), parse structured actions, and apply them."""
+    from db import get_chat_history
+
     snapshot = get_today_snapshot(date_str)
-    prompt = _build_prompt(user_message, date_str, snapshot)
+    hist = get_chat_history(date_str, room=room, limit=12)
+    # Exclude the latest user message if already persisted before calling coach
+    if hist and hist[-1].get("role") == "user" and str(hist[-1].get("content") or "").strip() == user_message.strip():
+        hist = hist[:-1]
+    prompt = _build_prompt(user_message, date_str, snapshot, room=room, recent_history=hist)
     stdout = _run_jarvis(prompt)
 
     try:

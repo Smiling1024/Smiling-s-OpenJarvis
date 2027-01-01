@@ -171,6 +171,7 @@ STATIC_DIR = BASE_DIR / "static"
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 APP_PASSWORD = os.environ.get("LIFEREBUILD_PASSWORD", "SMiLing1024")
+JARVIS_TOKEN = (os.environ.get("JARVIS_TOKEN") or "").strip()
 SESSION_SECRET = hashlib.sha256(f"liferebuild:{APP_PASSWORD}:gate".encode("utf-8")).digest()
 COOKIE_NAME = "lr_session"
 
@@ -227,6 +228,7 @@ async def auth_gate(request: Request, call_next):
         "/api/auth/me",
         "/api/companion-text",
         "/api/ms-graph/oauth/callback",
+        "/api/widget-summary",
     }
     if path.startswith("/api/") and path not in public_api_paths:
         token = request.cookies.get(COOKIE_NAME)
@@ -465,6 +467,7 @@ class GoalsSettingsUpdate(BaseModel):
 class ChatRequest(BaseModel):
     date: str | None = None
     message: str = Field(min_length=1, max_length=1200)
+    room: Literal["coach", "reader", "planner"] = "coach"
 
 
 class LoginRequest(BaseModel):
@@ -1582,7 +1585,7 @@ async def api_companion_advise(capture_id: int, payload: CompanionAdviseRequest)
         header = f"📄 **Companion Loaded:** {cap.get('title') or 'Shared Page'}"
         if cap.get("url"):
             header += f"\n🔗 {cap['url']}"
-        saved_msg = save_chat_message(ds, "assistant", f"{header}\n\n{res['advice']}", [])
+        saved_msg = save_chat_message(ds, "assistant", f"{header}\n\n{res['advice']}", [], room="reader")
     return {"ok": True, **res, "assistant_message": saved_msg}
 
 
@@ -2124,40 +2127,46 @@ def delete_goal_step(step_id: int, date_param: str | None = Query(default=None, 
     return get_today_snapshot(ds)
 
 
-# ---- AI Coach Chat ----
+# ---- AI Coach Chat Rooms (Coach, Reader, Planner) ----
 
 @app.get("/api/chat")
-def list_chat(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def list_chat(
+    date_param: str | None = Query(default=None, alias="date"),
+    room: Literal["coach", "reader", "planner"] = Query(default="coach"),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
-    return {"date": ds, "messages": get_chat_history(ds)}
+    return {"date": ds, "room": room, "messages": get_chat_history(ds, room=room)}
 
 
 @app.post("/api/chat")
 async def send_chat(payload: ChatRequest) -> dict[str, Any]:
     ds = validate_date(payload.date)
+    room = payload.room
     user_text = payload.message.strip()
-    user_msg = save_chat_message(ds, "user", user_text, [])
+    user_msg = save_chat_message(ds, "user", user_text, [], room=room)
 
     try:
-        reply, applied = await asyncio.to_thread(call_openjarvis_coach, user_text, ds)
+        reply, applied = await asyncio.to_thread(call_openjarvis_coach, user_text, ds, room)
     except Exception as exc:  # noqa: BLE001
         err_text = f"OpenRouter / Coach Error: {exc}"
-        assistant_msg = save_chat_message(ds, "assistant", err_text, [])
+        assistant_msg = save_chat_message(ds, "assistant", err_text, [], room=room)
         try:
             today_snap = get_today_snapshot(ds)
         except Exception:
             today_snap = None
         return {
             "ok": False,
+            "room": room,
             "error": str(exc),
             "user_message": user_msg,
             "assistant_message": assistant_msg,
             "today": today_snap,
         }
 
-    assistant_msg = save_chat_message(ds, "assistant", reply, applied)
+    assistant_msg = save_chat_message(ds, "assistant", reply, applied, room=room)
     return {
         "ok": True,
+        "room": room,
         "user_message": user_msg,
         "assistant_message": assistant_msg,
         "today": get_today_snapshot(ds),
@@ -2165,11 +2174,68 @@ async def send_chat(payload: ChatRequest) -> dict[str, Any]:
 
 
 @app.delete("/api/chat")
-def clear_chat(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+def clear_chat(
+    date_param: str | None = Query(default=None, alias="date"),
+    room: Literal["coach", "reader", "planner"] = Query(default="coach"),
+) -> dict[str, Any]:
     ds = validate_date(date_param)
     with get_conn() as conn:
-        conn.execute("DELETE FROM chat_messages WHERE date = ?", (ds,))
-    return {"ok": True, "date": ds}
+        conn.execute("DELETE FROM chat_messages WHERE date = ? AND room = ?", (ds, room))
+    return {"ok": True, "date": ds, "room": room}
+
+
+@app.get("/api/widget-summary")
+def widget_summary(
+    request: Request,
+    token: str = Query(default=""),
+    date_param: str | None = Query(default=None, alias="date"),
+) -> dict[str, Any]:
+    auth_hdr = request.headers.get("authorization", "")
+    bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+    supplied = (token or request.headers.get("x-jarvis-token") or bearer or "").strip()
+    cookie_tok = request.cookies.get(COOKIE_NAME)
+
+    valid_tok = bool(supplied) and (
+        hmac.compare_digest(supplied.encode("utf-8"), APP_PASSWORD.encode("utf-8"))
+        or (bool(JARVIS_TOKEN) and hmac.compare_digest(supplied.encode("utf-8"), JARVIS_TOKEN.encode("utf-8")))
+    )
+    if not valid_tok and not _verify_session_token(cookie_tok):
+        raise HTTPException(status_code=401, detail="Invalid widget token")
+
+    ds = validate_date(date_param)
+    snap = get_today_snapshot(ds)
+    summary = snap.get("summary") or {}
+    settings = snap.get("settings") or {}
+    tasks = snap.get("tasks") or []
+
+    letter_grade = str(summary.get("letter_grade") or "B").strip() or "B"
+
+    pending = [t for t in tasks if not t.get("completed")]
+    pending.sort(key=lambda t: (0 if (t.get("scheduled_time") or "").strip() else 1, (t.get("scheduled_time") or "99:99"), int(t.get("sort_order") or 0)))
+    if pending:
+        nxt = pending[0]
+        stime = str(nxt.get("scheduled_time") or "").strip()
+        stitle = str(nxt.get("title") or "Task").strip()
+        next_scheduled_task = f"{stime} {stitle}".strip() if stime else stitle
+    else:
+        next_scheduled_task = "All clear"
+
+    protein_goal = float(settings.get("protein_goal") or 140)
+    protein_done = float(summary.get("protein_g") or 0)
+    remaining_protein_g = max(0, int(round(protein_goal - protein_done)))
+
+    habits_done = int(summary.get("habits_done") or 0)
+    habits_total = int(summary.get("habits_total") or 0)
+    completed_habits_count = f"{habits_done}/{habits_total}"
+
+    return {
+        "ok": True,
+        "date": ds,
+        "letter_grade": letter_grade,
+        "next_scheduled_task": next_scheduled_task,
+        "remaining_protein_g": remaining_protein_g,
+        "completed_habits_count": completed_habits_count,
+    }
 
 
 # Static frontend
