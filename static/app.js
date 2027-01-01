@@ -9,6 +9,22 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   }
 
+  function getLogicalTodayHKT(nowMs = Date.now()) {
+    // 02:00 AM Asia/Hong_Kong rollover: subtract 2 hours before formatting HKT calendar date
+    const shifted = new Date(nowMs - 2 * 60 * 60 * 1000);
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: "Asia/Hong_Kong",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(shifted);
+    const map = {};
+    for (const p of parts) {
+      if (p.type !== "literal") map[p.type] = p.value;
+    }
+    return `${map.year}-${map.month}-${map.day}`;
+  }
+
   function shiftISO(iso, delta) {
     const [y, m, d] = iso.split("-").map(Number);
     const dt = new Date(y, m - 1, d);
@@ -39,6 +55,8 @@
     return div.innerHTML;
   }
 
+  const initialLogicalToday = getLogicalTodayHKT();
+
   const state = {
     tab: "dashboard",
     planSub: "schedule",
@@ -46,7 +64,8 @@
     gymSub: "workouts",
     asstSub: "email",
     moreSub: "wellbeing",
-    date: localISO(),
+    date: initialLogicalToday,
+    logicalToday: initialLogicalToday,
     data: null,
     scheduleRange: { start: "", end: "", by_date: {} },
     sending: false,
@@ -613,15 +632,53 @@
     }
   }
 
+  async function checkLogicalDayRollover() {
+    if (document.body.classList.contains("app-locked")) return;
+    const latestToday = getLogicalTodayHKT();
+    if (!state.logicalToday) {
+      state.logicalToday = latestToday;
+      return;
+    }
+    if (latestToday !== state.logicalToday) {
+      const wasFollowingToday = state.date === state.logicalToday;
+      state.logicalToday = latestToday;
+      if (wasFollowingToday) {
+        state.date = latestToday;
+      }
+      state.chatCache = { coach: null, reader: null, planner: null };
+      if (!state.syncInFlight) {
+        state.syncInFlight = true;
+        try {
+          const drawerOpen = $("coach-drawer")?.classList.contains("open");
+          await Promise.all([
+            loadSnapshot(),
+            drawerOpen ? loadChat(state.chatRoom) : Promise.resolve(),
+            state.tab === "plan" && state.planSub === "schedule" ? loadScheduleRange() : Promise.resolve(),
+          ]);
+          toast(`已切換至新的一天 (${latestToday})`);
+        } catch (_) {
+          // ignore transient offline errors during rollover
+        } finally {
+          state.syncInFlight = false;
+        }
+      }
+    }
+  }
+
   function startRealtimeSync() {
     stopRealtimeSync();
     state.syncTimer = setInterval(checkSyncVersion, 2000);
+    state.rolloverTimer = setInterval(checkLogicalDayRollover, 30000);
   }
 
   function stopRealtimeSync() {
     if (state.syncTimer) {
       clearInterval(state.syncTimer);
       state.syncTimer = null;
+    }
+    if (state.rolloverTimer) {
+      clearInterval(state.rolloverTimer);
+      state.rolloverTimer = null;
     }
   }
 
@@ -1198,7 +1255,7 @@
 
     const wrap = $("cal-grid-wrap");
     const byDate = state.scheduleRange.by_date || {};
-    const todayISO = localISO();
+    const todayISO = getLogicalTodayHKT();
 
     if (state.calMode === "day") {
       wrap.innerHTML = "";
@@ -1589,7 +1646,7 @@
 
   function renderMoreHealth(data, skipFetch = false) {
     const { summary, settings, workouts, workout_templates, nutrition, health_insight, body_weight, workout_insight } = data;
-    $("health-date-lbl").textContent = data.date === localISO() ? `Today · ${data.date.slice(5)}` : data.date;
+    $("health-date-lbl").textContent = data.date === getLogicalTodayHKT() ? `Today · ${data.date.slice(5)}` : data.date;
     if (body_weight?.weight_kg != null) {
       $("bw-input").value = body_weight.weight_kg;
     }
@@ -4284,7 +4341,11 @@
 
     $("health-date-prev").addEventListener("click", async () => { state.date = shiftISO(state.date, -1); await loadSnapshot(); });
     $("health-date-next").addEventListener("click", async () => { state.date = shiftISO(state.date, 1); await loadSnapshot(); });
-    $("health-date-lbl").addEventListener("click", async () => { state.date = localISO(); await loadSnapshot(); });
+    $("health-date-lbl").addEventListener("click", async () => {
+      state.logicalToday = getLogicalTodayHKT();
+      state.date = state.logicalToday;
+      await loadSnapshot();
+    });
 
     $("bw-save-btn").addEventListener("click", () => {
       const val = Math.round(Number($("bw-input").value) * 10) / 10;
@@ -4838,6 +4899,9 @@
 
     // Auth & Biometric Passkeys
     async function completeUnlock() {
+      const latestToday = getLogicalTodayHKT();
+      state.logicalToday = latestToday;
+      state.date = latestToday;
       showGate(false);
       await Promise.all([loadHealth(), loadSnapshot(), loadChat(), loadPasskeys()]);
       startRealtimeSync();
@@ -4846,6 +4910,7 @@
 
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && !document.body.classList.contains("app-locked")) {
+        checkLogicalDayRollover();
         checkSyncVersion();
       }
     });
