@@ -713,7 +713,16 @@ def init_db(today_str: str | None = None) -> None:
         _ensure_column(conn, "habits", "difficulty_tier", "INTEGER NOT NULL DEFAULT 1")
         _ensure_column(conn, "habits", "difficulty_tiers_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "habits", "log_category", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "habits", "metric_type", "TEXT NOT NULL DEFAULT 'manual'")
+        _ensure_column(conn, "habits", "dummy_target", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "habits", "tier1_target", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "habits", "tier2_target", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "habits", "tier3_target", "REAL NOT NULL DEFAULT 0")
+        _ensure_column(conn, "habits", "evolution_notice", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "habits", "last_evolved_date", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "habit_logs", "mode", "TEXT NOT NULL DEFAULT 'full'")
+        _ensure_column(conn, "habit_logs", "tier_achieved", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "habit_logs", "metric_value", "REAL NOT NULL DEFAULT 0")
         _ensure_column(conn, "monthly_reviews", "overall_grade", "TEXT NOT NULL DEFAULT 'B'")
         _ensure_column(conn, "monthly_reviews", "section_grades_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "email_alerts", "push_sent", "INTEGER NOT NULL DEFAULT 0")
@@ -721,6 +730,7 @@ def init_db(today_str: str | None = None) -> None:
         _ensure_column(conn, "chat_messages", "image_data", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "checkins", "steps", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "checkins", "active_kcal", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "checkins", "screen_time_min", "INTEGER NOT NULL DEFAULT 0")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_date_room ON chat_messages(date, room)")
 
         # Default goals, rest, sentinel & web push settings
@@ -756,6 +766,9 @@ def init_db(today_str: str | None = None) -> None:
             ("vapid_public_key", ""),
             ("vapid_private_key", ""),
             ("vapid_subject", "mailto:jarvis@liferebuild.local"),
+            ("steps_routine_id", ""),
+            ("steps_threshold", "7000"),
+            ("steps_last_notified_date", ""),
             ("sync_version", str(int(time.time() * 1000))),
         ):
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -791,6 +804,109 @@ def _seed_finance_defaults(conn: sqlite3.Connection) -> None:
     )
 
 
+DEFAULT_METRIC_LADDERS: dict[str, tuple[float, float, float, float]] = {
+    "steps": (2000.0, 5000.0, 7000.0, 10000.0),
+    "study_minutes": (15.0, 30.0, 60.0, 90.0),
+    "protein_g": (60.0, 100.0, 130.0, 150.0),
+    "screen_time": (180.0, 120.0, 90.0, 60.0),
+}
+
+
+def infer_habit_metric_type(title: str) -> str:
+    t = (title or "").strip().lower()
+    if any(k in t for k in ("step", "walk", "步", "行路")):
+        return "steps"
+    if any(k in t for k in ("study", "learn", "read", "course", "homework", "讀書", "學習", "溫習", "複習")):
+        return "study_minutes"
+    if any(k in t for k in ("protein", "calo", "nutrition", "diet", "macro", "飲食", "蛋白", "熱量")):
+        return "protein_g"
+    if any(k in t for k in ("screen", "phone", "social", "螢幕", "手機", "少看")):
+        return "screen_time"
+    return "manual"
+
+
+def format_metric_target(val: float, metric_type: str) -> str:
+    v = float(val or 0.0)
+    if v <= 0:
+        return ""
+    num = f"{int(round(v)):,}" if abs(v - round(v)) < 0.05 else f"{round(v, 1):g}"
+    if metric_type == "steps":
+        return f"{num} steps"
+    if metric_type in ("study_minutes", "screen_time"):
+        return f"{num} min"
+    if metric_type == "protein_g":
+        return f"{num}g protein"
+    return num
+
+
+def tier_score_weight(tier_achieved: int) -> float:
+    t = int(tier_achieved)
+    if t <= 0:
+        return 0.60
+    if t == 1:
+        return 1.00
+    if t == 2:
+        return 1.20
+    return 1.40
+
+
+def evaluate_14d_habit_consistency(conn: Any, habit_row: dict[str, Any], date_str: str) -> dict[str, Any]:
+    """Compute rolling 14-day Tier 1+ consistency and eligibility for autonomous AI Tier Evolution."""
+    hid = int(habit_row["id"])
+    rec = (habit_row.get("recurrence") or "daily") or "daily"
+    anchor = date.fromisoformat(date_str)
+    start_d = anchor - timedelta(days=13)
+    start_str = start_d.isoformat()
+
+    rows = conn.execute(
+        """
+        SELECT date, completed, COALESCE(mode, 'full') AS mode, COALESCE(tier_achieved, 1) AS tier_achieved
+        FROM habit_logs
+        WHERE habit_id = ? AND date BETWEEN ? AND ?
+        """,
+        (hid, start_str, date_str),
+    ).fetchall()
+    t1_plus_dates: set[str] = set()
+    any_done_dates: set[str] = set()
+    for r in rows:
+        if not bool(r["completed"]):
+            continue
+        ds = str(r["date"])
+        any_done_dates.add(ds)
+        t_ach = 0 if (str(r["mode"] or "") == "bare_minimum" and int(r["tier_achieved"] or 0) == 0) else int(r["tier_achieved"] or 1)
+        if str(r["mode"] or "") == "bare_minimum" and int(r["tier_achieved"] or 1) <= 0:
+            t_ach = 0
+        if t_ach >= 1:
+            t1_plus_dates.add(ds)
+
+    scheduled_14d = 0
+    for off in range(14):
+        cds = (start_d + timedelta(days=off)).isoformat()
+        if _habit_applies_to_date(rec, cds):
+            scheduled_14d += 1
+    scheduled_14d = max(1, scheduled_14d)
+    tier1_plus_days = len(t1_plus_dates)
+    rate_pct = round((tier1_plus_days / scheduled_14d) * 100.0, 1)
+
+    last_ev = str(habit_row.get("last_evolved_date") or "").strip()
+    cooldown_ok = True
+    if last_ev:
+        try:
+            cooldown_ok = (anchor - date.fromisoformat(last_ev)).days >= 14
+        except ValueError:
+            cooldown_ok = True
+
+    eligible = (tier1_plus_days >= 7) and ((tier1_plus_days / scheduled_14d) >= 0.80) and cooldown_ok
+    return {
+        "habit_id": hid,
+        "scheduled_14d": scheduled_14d,
+        "tier1_plus_days": tier1_plus_days,
+        "any_logged_days": len(any_done_dates),
+        "rate_pct": rate_pct,
+        "eligible": eligible,
+    }
+
+
 def infer_habit_log_category(title: str) -> str:
     t = (title or "").strip().lower()
     if any(k in t for k in ("gym", "workout", "strength", "lift", "ppl", "squat", "bench", "deadlift", "健身", "重訓", "訓練", "舉重")):
@@ -819,7 +935,9 @@ def _backfill_habit_defaults(conn: sqlite3.Connection) -> None:
         "read": ("21:30", "daily", "Read 2 pages", ["Read 2 pages", "Read 10 pages", "Read 25 pages"]),
         "screen-free": ("22:30", "daily", "Phone away 10 min before bed", ["15 min screen-free", "30 min screen-free", "45 min + journal"]),
     }
-    rows = conn.execute("SELECT id, title, scheduled_time, recurrence, bare_minimum, difficulty_tiers_json, log_category FROM habits").fetchall()
+    rows = conn.execute(
+        "SELECT id, title, scheduled_time, recurrence, bare_minimum, difficulty_tiers_json, log_category, metric_type, dummy_target, tier1_target, tier2_target, tier3_target FROM habits"
+    ).fetchall()
     for r in rows:
         t_low = r["title"].lower()
         for key, (stime, rec, bare, tiers) in defaults.items():
@@ -838,6 +956,20 @@ def _backfill_habit_defaults(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE habits SET log_category = ? WHERE id = ?",
                 (infer_habit_log_category(r["title"]), r["id"]),
+            )
+        mtype = (r["metric_type"] or "manual").strip().lower()
+        if mtype == "manual":
+            inferred_m = infer_habit_metric_type(r["title"])
+            if inferred_m != "manual":
+                mtype = inferred_m
+                conn.execute("UPDATE habits SET metric_type = ? WHERE id = ?", (mtype, r["id"]))
+        if mtype in DEFAULT_METRIC_LADDERS and not any(
+            float(r[k] or 0) > 0 for k in ("dummy_target", "tier1_target", "tier2_target", "tier3_target")
+        ):
+            d0, t1, t2, t3 = DEFAULT_METRIC_LADDERS[mtype]
+            conn.execute(
+                "UPDATE habits SET dummy_target = ?, tier1_target = ?, tier2_target = ?, tier3_target = ? WHERE id = ?",
+                (d0, t1, t2, t3, r["id"]),
             )
 
 
@@ -1902,9 +2034,13 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             """
             SELECT h.id, h.title, h.icon, h.color, h.target_label, h.routine_period,
                    h.recurrence, h.scheduled_time, h.bare_minimum,
-                   h.difficulty_tier, h.difficulty_tiers_json, h.log_category, h.sort_order,
+                   h.difficulty_tier, h.difficulty_tiers_json, h.log_category,
+                   h.metric_type, h.dummy_target, h.tier1_target, h.tier2_target, h.tier3_target,
+                   h.evolution_notice, h.last_evolved_date, h.sort_order,
                    COALESCE(l.completed, 0) AS completed,
-                   COALESCE(l.mode, '') AS log_mode
+                   COALESCE(l.mode, '') AS log_mode,
+                   COALESCE(l.tier_achieved, 1) AS tier_achieved,
+                   COALESCE(l.metric_value, 0) AS metric_value
             FROM habits h
             LEFT JOIN habit_logs l ON l.habit_id = h.id AND l.date = ?
             WHERE h.active = 1
@@ -1940,6 +2076,38 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
                 tiers = [str(x).strip() for x in json.loads(raw_tiers or "[]") if str(x).strip()]
             except json.JSONDecodeError:
                 tiers = []
+            mtype = (item.get("metric_type") or "manual").strip().lower() or "manual"
+            item["metric_type"] = mtype
+            item["dummy_target"] = float(item.get("dummy_target") or 0.0)
+            item["tier1_target"] = float(item.get("tier1_target") or 0.0)
+            item["tier2_target"] = float(item.get("tier2_target") or 0.0)
+            item["tier3_target"] = float(item.get("tier3_target") or 0.0)
+            item["evolution_notice"] = str(item.get("evolution_notice") or "")
+            item["last_evolved_date"] = str(item.get("last_evolved_date") or "")
+            item["completed"] = bool(item["completed"])
+            if item["completed"]:
+                raw_tach = int(item.get("tier_achieved") if item.get("tier_achieved") is not None else 1)
+                if item.get("log_mode") == "bare_minimum" and raw_tach <= 0:
+                    item["tier_achieved"] = 0
+                elif item.get("log_mode") == "bare_minimum" and raw_tach == 1 and not any(
+                    item[k] > 0 for k in ("dummy_target", "tier1_target", "tier2_target", "tier3_target")
+                ):
+                    item["tier_achieved"] = 0
+                else:
+                    item["tier_achieved"] = max(0, min(3, raw_tach))
+            else:
+                item["tier_achieved"] = 0
+            item["metric_value"] = float(item.get("metric_value") or 0.0)
+            if not tiers and any(item[k] > 0 for k in ("tier1_target", "tier2_target", "tier3_target")):
+                tiers = [
+                    x for x in (
+                        format_metric_target(item["tier1_target"], mtype),
+                        format_metric_target(item["tier2_target"], mtype),
+                        format_metric_target(item["tier3_target"], mtype),
+                    ) if x
+                ]
+            if not (item.get("bare_minimum") or "").strip() and item["dummy_target"] > 0:
+                item["bare_minimum"] = format_metric_target(item["dummy_target"], mtype)
             tier_num = max(1, int(item.get("difficulty_tier") or 1))
             if tiers:
                 tier_num = min(tier_num, len(tiers))
@@ -1951,7 +2119,6 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
             item["current_tier_label"] = cur_tier_label
             item["log_category"] = (item.get("log_category") or "none").strip().lower() or "none"
             item["level_up_eligible"] = (cur_s >= 7) and (not tiers or tier_num < len(tiers))
-            item["completed"] = bool(item["completed"])
             item["scheduled_today"] = _habit_applies_to_date(item["recurrence"], date_str)
             item["streak"] = cur_s
             item["best_streak"] = best_s
@@ -2075,10 +2242,15 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
         tasks_done = sum(1 for t in tasks if t["completed"])
         habits_done = sum(1 for h in scheduled_routines if h["completed"])
         habits_total = len(scheduled_routines)
+        habit_points = sum(
+            tier_score_weight(h.get("tier_achieved", 1))
+            for h in scheduled_routines
+            if h["completed"]
+        )
 
-        # Academic grade score (0-100) from routines, tasks, and health logs
+        # Academic grade score (0-100) from routines (scaled by Dummy/T1/T2/T3), tasks, and health logs
         task_ratio = (tasks_done / len(tasks)) if tasks else 1.0
-        habit_ratio = (habits_done / habits_total) if habits_total else 1.0
+        habit_ratio = min(1.25, habit_points / habits_total) if habits_total else 1.0
         water_ratio = min(1.0, total_water_ml / max(1, settings["water_goal_ml"]))
         cal_ratio = min(1.0, total_calories / max(1, settings["calorie_goal"]))
         nutrition_score = (
@@ -2089,7 +2261,7 @@ def get_today_snapshot(date_str: str) -> dict[str, Any]:
         workout_ratio = min(1.0, total_volume / max(1, settings["workout_goal_volume"] * 0.4)) if workouts else 0.0
         health_score = (water_ratio * 0.35) + (nutrition_score * 0.35) + (workout_ratio * 0.30)
 
-        life_score = round((habit_ratio * 40) + (task_ratio * 30) + (health_score * 30))
+        life_score = min(100, round((habit_ratio * 40) + (task_ratio * 30) + (health_score * 30)))
         letter_grade = "REST" if rest_mode["active"] else compute_letter_grade(life_score)
 
         bw_row = conn.execute(
@@ -2278,6 +2450,38 @@ def get_auto_tick_rules(conn: Any) -> list[dict[str, Any]]:
         item["enabled"] = bool(item.get("enabled"))
         out.append(item)
     return out
+
+
+def set_habit_completion(
+    conn: Any,
+    habit_id: int,
+    date_str: str,
+    completed: bool = True,
+    mode: str = "full",
+    tier_achieved: int | None = None,
+    metric_value: float = 0.0,
+) -> None:
+    """Insert/update or clear habit_logs completion record (shared by manual UI toggle and Auto-Tick)."""
+    if completed:
+        if tier_achieved is None:
+            t_val = 0 if mode == "bare_minimum" else 1
+        else:
+            t_val = max(0, min(3, int(tier_achieved)))
+        clean_mode = "bare_minimum" if t_val == 0 else (mode if mode in ("full", "bare_minimum") else "full")
+        conn.execute(
+            """
+            INSERT INTO habit_logs (habit_id, date, completed, mode, tier_achieved, metric_value)
+            VALUES (?, ?, 1, ?, ?, ?)
+            ON CONFLICT(habit_id, date) DO UPDATE SET
+                completed = 1,
+                mode = excluded.mode,
+                tier_achieved = excluded.tier_achieved,
+                metric_value = excluded.metric_value
+            """,
+            (int(habit_id), date_str, clean_mode, t_val, round(float(metric_value or 0.0), 1)),
+        )
+    else:
+        conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (int(habit_id), date_str))
 
 
 def get_progress(range_key: str, end_date_str: str) -> dict[str, Any]:
@@ -3267,21 +3471,32 @@ def gather_calendar_month_metrics(
     gym_sessions = len({r["date"] for r in wo_rows})
     gym_volume_kg = round(sum(float(r["sets"]) * float(r["reps"]) * (float(r["weight_kg"]) or 1.0) for r in wo_rows), 1)
 
-    # 3. Routines Consistency
+    # 3. Routines Consistency (scaled by Dummy 0.6x, Tier 1 1.0x, Tier 2 1.2x, Tier 3 1.4x)
     h_rows = conn.execute("SELECT id, recurrence FROM habits WHERE active = 1").fetchall()
+    hlog_tier_rows = conn.execute(
+        """
+        SELECT habit_id, date, COALESCE(tier_achieved, 1) AS tier_achieved, COALESCE(mode, 'full') AS mode
+        FROM habit_logs
+        WHERE completed = 1 AND date BETWEEN ? AND ?
+        """,
+        (start_str, date_str),
+    ).fetchall()
+    hd_weights: dict[tuple[int, str], float] = {}
     if habit_dates_map is None:
-        hlog_rows = conn.execute(
-            "SELECT habit_id, date FROM habit_logs WHERE completed = 1 AND date BETWEEN ? AND ?",
-            (start_str, date_str),
-        ).fetchall()
         hd_map: dict[int, set[str]] = {}
-        for r in hlog_rows:
-            hd_map.setdefault(int(r["habit_id"]), set()).add(r["date"])
     else:
         hd_map = habit_dates_map
+    for r in hlog_tier_rows:
+        hid_r = int(r["habit_id"])
+        ds_r = str(r["date"])
+        if habit_dates_map is None:
+            hd_map.setdefault(hid_r, set()).add(ds_r)
+        t_ach = 0 if (str(r["mode"] or "") == "bare_minimum" and int(r["tier_achieved"] or 0) <= 0) else int(r["tier_achieved"] or 1)
+        hd_weights[(hid_r, ds_r)] = tier_score_weight(t_ach)
 
     expected_mtd = 0
-    done_mtd = 0
+    done_mtd = 0.0
+    done_checks_count = 0
     remaining_expected = 0
     for h in h_rows:
         hid = int(h["id"])
@@ -3294,14 +3509,15 @@ def gather_calendar_month_metrics(
             is_rest_freeze = r_on and (r_st <= cds <= r_en) and rest_mode.get("strategy") == "freeze"
             if cds <= date_str:
                 if cds in done_set:
-                    done_mtd += 1
+                    done_mtd += hd_weights.get((hid, cds), 1.0)
+                    done_checks_count += 1
                     expected_mtd += 1
                 elif not is_rest_freeze:
                     expected_mtd += 1
             else:
                 if not is_rest_freeze:
                     remaining_expected += 1
-    habit_rate_pct = min(100.0, round((done_mtd / expected_mtd) * 100.0, 1)) if expected_mtd > 0 else 0.0
+    habit_rate_pct = min(125.0, round((done_mtd / expected_mtd) * 100.0, 1)) if expected_mtd > 0 else 0.0
 
     # 4. Nutrition / Protein Goal Days
     protein_goal = float(settings.get("protein_goal") or 140)
@@ -3358,7 +3574,8 @@ def gather_calendar_month_metrics(
         "gym": {"sessions": gym_sessions, "volume_kg": gym_volume_kg},
         "habits": {
             "rate_pct": habit_rate_pct,
-            "done_checks": done_mtd,
+            "done_checks": done_checks_count,
+            "weighted_points": round(done_mtd, 2),
             "expected_checks": expected_mtd,
             "remaining_expected_checks": remaining_expected,
             "active_count": len(h_rows),

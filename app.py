@@ -28,6 +28,7 @@ from coach import (
     analyze_reading_page,
     calibrate_and_lock_monthly_benchmarks,
     call_openjarvis_coach,
+    check_and_evolve_habits,
     check_watched_site,
     exchange_ms_graph_oauth_code,
     generate_habit_advice,
@@ -46,11 +47,13 @@ from coach import (
     send_web_push_to_all,
 )
 from db import (
+    DEFAULT_METRIC_LADDERS,
     bump_sync_version,
     compute_live_monthly_scorecard,
     consume_webauthn_challenge,
     delete_webauthn_credential,
     ensure_vapid_keys,
+    format_metric_target,
     get_active_email_alerts,
     get_auto_tick_rules,
     get_chat_history,
@@ -71,6 +74,7 @@ from db import (
     get_watched_sites,
     get_webauthn_credential,
     infer_habit_log_category,
+    infer_habit_metric_type,
     init_db,
     list_webauthn_credentials,
     save_chat_message,
@@ -78,6 +82,7 @@ from db import (
     save_webauthn_challenge,
     save_webauthn_credential,
     search_lapse_lessons,
+    set_habit_completion,
     update_webauthn_sign_count,
     wipe_all_user_data,
 )
@@ -367,18 +372,26 @@ class TaskReorder(BaseModel):
 LOG_CATEGORY_TYPE = Literal["none", "gym", "nutrition", "sleep", "mood", "study", "practice", "finance"]
 
 
+HABIT_METRIC_TYPE = Literal["manual", "steps", "study_minutes", "protein_g", "screen_time"]
+
+
 class HabitCreate(BaseModel):
     title: str = Field(min_length=1, max_length=80)
+    icon: str = Field(default="check", max_length=24)
+    color: Literal["sage", "teal", "amber", "slate", "blue", "rose"] = "sage"
     target_label: str = Field(default="Daily", max_length=32)
     routine_period: Literal["morning", "afternoon", "evening"] = "morning"
-    icon: str = Field(default="check", max_length=24)
-    color: Literal["sage", "teal", "amber", "slate"] = "sage"
     recurrence: str = Field(default="daily", max_length=40)
     scheduled_time: str = Field(default="", max_length=16)
     bare_minimum: str = Field(default="", max_length=120)
     difficulty_tier: int = Field(default=1, ge=1, le=5)
     difficulty_tiers: list[str] = Field(default_factory=list, max_length=5)
     log_category: LOG_CATEGORY_TYPE | None = None
+    metric_type: HABIT_METRIC_TYPE | None = None
+    dummy_target: float = Field(default=0, ge=0, le=500000)
+    tier1_target: float = Field(default=0, ge=0, le=500000)
+    tier2_target: float = Field(default=0, ge=0, le=500000)
+    tier3_target: float = Field(default=0, ge=0, le=500000)
 
 
 class HabitUpdate(BaseModel):
@@ -391,12 +404,19 @@ class HabitUpdate(BaseModel):
     difficulty_tier: int | None = Field(default=None, ge=1, le=5)
     difficulty_tiers: list[str] | None = Field(default=None, max_length=5)
     log_category: LOG_CATEGORY_TYPE | None = None
+    metric_type: HABIT_METRIC_TYPE | None = None
+    dummy_target: float | None = Field(default=None, ge=0, le=500000)
+    tier1_target: float | None = Field(default=None, ge=0, le=500000)
+    tier2_target: float | None = Field(default=None, ge=0, le=500000)
+    tier3_target: float | None = Field(default=None, ge=0, le=500000)
+    evolution_notice: str | None = Field(default=None, max_length=300)
 
 
 class HabitToggle(BaseModel):
     date: str | None = None
     completed: bool | None = None
     mode: Literal["full", "bare_minimum"] | None = None
+    tier_achieved: int | None = Field(default=None, ge=0, le=3)
 
 
 class RoutineComplete(BaseModel):
@@ -1224,15 +1244,31 @@ def create_habit(
 ) -> dict[str, Any]:
     ds = validate_date(date_param)
     rec = _normalize_recurrence(payload.recurrence)
+    mtype = payload.metric_type if payload.metric_type is not None else infer_habit_metric_type(payload.title)
+    d_t = round(float(payload.dummy_target or 0.0), 1)
+    t1_t = round(float(payload.tier1_target or 0.0), 1)
+    t2_t = round(float(payload.tier2_target or 0.0), 1)
+    t3_t = round(float(payload.tier3_target or 0.0), 1)
+    if mtype in DEFAULT_METRIC_LADDERS and not any(v > 0 for v in (d_t, t1_t, t2_t, t3_t)):
+        d_t, t1_t, t2_t, t3_t = DEFAULT_METRIC_LADDERS[mtype]
     tiers = [t.strip()[:80] for t in payload.difficulty_tiers if t.strip()][:5]
+    if not tiers and any(v > 0 for v in (t1_t, t2_t, t3_t)):
+        tiers = [x for x in (format_metric_target(t1_t, mtype), format_metric_target(t2_t, mtype), format_metric_target(t3_t, mtype)) if x]
+    bare_min = payload.bare_minimum.strip()
+    if not bare_min and d_t > 0:
+        bare_min = format_metric_target(d_t, mtype)
     tier_num = min(payload.difficulty_tier, len(tiers)) if tiers else payload.difficulty_tier
     log_cat = payload.log_category if payload.log_category is not None else infer_habit_log_category(payload.title)
     with get_conn() as conn:
         max_order = conn.execute("SELECT COALESCE(MAX(sort_order), 0) FROM habits").fetchone()[0]
         cur = conn.execute(
             """
-            INSERT INTO habits (title, icon, color, target_label, routine_period, recurrence, scheduled_time, bare_minimum, difficulty_tier, difficulty_tiers_json, log_category, sort_order)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO habits (
+                title, icon, color, target_label, routine_period, recurrence, scheduled_time,
+                bare_minimum, difficulty_tier, difficulty_tiers_json, log_category,
+                metric_type, dummy_target, tier1_target, tier2_target, tier3_target, sort_order
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 payload.title.strip(),
@@ -1242,10 +1278,15 @@ def create_habit(
                 payload.routine_period,
                 rec,
                 payload.scheduled_time.strip(),
-                payload.bare_minimum.strip(),
+                bare_min,
                 tier_num,
                 json.dumps(tiers, ensure_ascii=False),
                 log_cat,
+                mtype,
+                d_t,
+                t1_t,
+                t2_t,
+                t3_t,
                 max_order + 1,
             ),
         )
@@ -1253,7 +1294,7 @@ def create_habit(
         ver = bump_sync_version(conn)
     response.headers["X-Sync-Version"] = ver
     if lite:
-        return {"ok": True, "id": new_id, "log_category": log_cat, "version": ver}
+        return {"ok": True, "id": new_id, "log_category": log_cat, "metric_type": mtype, "version": ver}
     return get_today_snapshot(ds)
 
 
@@ -1277,6 +1318,12 @@ def update_habit(
         scheduled_time = payload.scheduled_time.strip() if payload.scheduled_time is not None else (row["scheduled_time"] or "")
         bare_minimum = payload.bare_minimum.strip() if payload.bare_minimum is not None else (row["bare_minimum"] or "")
         log_cat = payload.log_category if payload.log_category is not None else (row["log_category"] or "none")
+        mtype = payload.metric_type if payload.metric_type is not None else (row["metric_type"] or "manual")
+        d_t = round(float(payload.dummy_target), 1) if payload.dummy_target is not None else float(row["dummy_target"] or 0.0)
+        t1_t = round(float(payload.tier1_target), 1) if payload.tier1_target is not None else float(row["tier1_target"] or 0.0)
+        t2_t = round(float(payload.tier2_target), 1) if payload.tier2_target is not None else float(row["tier2_target"] or 0.0)
+        t3_t = round(float(payload.tier3_target), 1) if payload.tier3_target is not None else float(row["tier3_target"] or 0.0)
+        evo_notice = payload.evolution_notice.strip() if payload.evolution_notice is not None else str(row["evolution_notice"] or "")
         if payload.difficulty_tiers is not None:
             tiers = [t.strip()[:80] for t in payload.difficulty_tiers if t.strip()][:5]
             tiers_json = json.dumps(tiers, ensure_ascii=False)
@@ -1293,16 +1340,30 @@ def update_habit(
             """
             UPDATE habits
             SET title = ?, target_label = ?, routine_period = ?, recurrence = ?, scheduled_time = ?, bare_minimum = ?,
-                difficulty_tier = ?, difficulty_tiers_json = ?, log_category = ?
+                difficulty_tier = ?, difficulty_tiers_json = ?, log_category = ?,
+                metric_type = ?, dummy_target = ?, tier1_target = ?, tier2_target = ?, tier3_target = ?, evolution_notice = ?
             WHERE id = ?
             """,
-            (title, target_label, routine_period, recurrence, scheduled_time, bare_minimum, tier_num, tiers_json, log_cat, habit_id),
+            (
+                title, target_label, routine_period, recurrence, scheduled_time, bare_minimum,
+                tier_num, tiers_json, log_cat, mtype, d_t, t1_t, t2_t, t3_t, evo_notice, habit_id,
+            ),
         )
         ver = bump_sync_version(conn)
     response.headers["X-Sync-Version"] = ver
     if lite:
         return {"ok": True, "id": habit_id, "version": ver}
     return get_today_snapshot(ds)
+
+
+@app.post("/api/habits/evolve-check")
+async def evolve_habits_endpoint(date_param: str | None = Query(default=None, alias="date")) -> dict[str, Any]:
+    ds = validate_date(date_param)
+    evolved = await asyncio.to_thread(check_and_evolve_habits, ds)
+    if evolved:
+        with get_conn() as conn:
+            bump_sync_version(conn)
+    return {"ok": True, "date": ds, "evolved": evolved, "today": get_today_snapshot(ds)}
 
 
 @app.post("/api/habits/routine-complete")
@@ -1312,20 +1373,12 @@ def complete_routine(payload: RoutineComplete, response: Response) -> dict[str, 
         low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
         low_on = bool(low_row and str(low_row["value"]) == "1")
         mode = payload.mode or ("bare_minimum" if low_on else "full")
+        t_ach = 0 if mode == "bare_minimum" else 1
         hrows = conn.execute(
             "SELECT id FROM habits WHERE active = 1 AND routine_period = ?", (payload.period,)
         ).fetchall()
         for hr in hrows:
-            if payload.completed:
-                conn.execute(
-                    """
-                    INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
-                    ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
-                    """,
-                    (hr["id"], ds, mode),
-                )
-            else:
-                conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (hr["id"], ds))
+            set_habit_completion(conn, int(hr["id"]), ds, payload.completed, mode, tier_achieved=t_ach)
         ver = bump_sync_version(conn)
     response.headers["X-Sync-Version"] = ver
     return get_today_snapshot(ds)
@@ -1336,7 +1389,7 @@ def toggle_habit(habit_id: int, payload: HabitToggle, response: Response, lite: 
     ds = validate_date(payload.date)
     with get_conn() as conn:
         exists = conn.execute(
-            "SELECT id, title, log_category FROM habits WHERE id = ? AND active = 1", (habit_id,)
+            "SELECT id, title, log_category, difficulty_tier FROM habits WHERE id = ? AND active = 1", (habit_id,)
         ).fetchone()
         if exists is None:
             raise HTTPException(status_code=404, detail="Habit not found")
@@ -1345,25 +1398,22 @@ def toggle_habit(habit_id: int, payload: HabitToggle, response: Response, lite: 
         ).fetchone()
         cur_done = bool(cur_row and cur_row["completed"])
         target = (not cur_done) if payload.completed is None else payload.completed
+        t_ach = 0
         if target:
             low_row = conn.execute("SELECT value FROM settings WHERE key = 'low_energy_mode'").fetchone()
             low_on = bool(low_row and str(low_row["value"]) == "1")
             mode = payload.mode or ("bare_minimum" if low_on else "full")
-            conn.execute(
-                """
-                INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
-                ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
-                """,
-                (habit_id, ds, mode),
-            )
+            t_ach = payload.tier_achieved if payload.tier_achieved is not None else (0 if mode == "bare_minimum" else max(1, min(3, int(exists["difficulty_tier"] or 1))))
+            set_habit_completion(conn, habit_id, ds, True, mode, tier_achieved=t_ach)
         else:
-            conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (habit_id, ds))
+            set_habit_completion(conn, habit_id, ds, False)
         ver = bump_sync_version(conn)
     response.headers["X-Sync-Version"] = ver
     toggled = {
         "id": habit_id,
         "title": exists["title"],
         "completed": bool(target),
+        "tier_achieved": int(t_ach) if target else 0,
         "log_category": (exists["log_category"] or "none").lower(),
     }
     if lite:
@@ -2150,11 +2200,14 @@ async def api_integrations_ingest(
                 sleep_q = int(data["sleep_quality"]) if data.get("sleep_quality") is not None else int(cur_ci["sleep_quality"] if cur_ci else 7)
                 steps = max(0, int(float(data["steps"]))) if data.get("steps") is not None else int(cur_ci["steps"] if cur_ci else 0)
                 active_kcal = max(0, int(float(data["active_kcal"]))) if data.get("active_kcal") is not None else int(cur_ci["active_kcal"] if cur_ci else 0)
+                scr_in = data.get("screen_time_min") if data.get("screen_time_min") is not None else data.get("screen_time")
+                cur_scr = int(cur_ci["screen_time_min"] or 0) if (cur_ci and "screen_time_min" in cur_ci.keys()) else 0
+                screen_time_min = max(0, int(float(scr_in))) if scr_in is not None else cur_scr
                 journal = str(data.get("journal") if data.get("journal") is not None else (cur_ci["journal"] if cur_ci else "")).strip()
                 conn.execute(
                     """
-                    INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal, screen_time_min, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
                     ON CONFLICT(date) DO UPDATE SET
                         mood = excluded.mood,
                         energy = excluded.energy,
@@ -2163,9 +2216,10 @@ async def api_integrations_ingest(
                         journal = excluded.journal,
                         steps = excluded.steps,
                         active_kcal = excluded.active_kcal,
+                        screen_time_min = excluded.screen_time_min,
                         updated_at = datetime('now')
                     """,
-                    (ds, max(1, min(10, mood)), max(1, min(10, energy)), max(0.0, min(24.0, sleep_h)), max(1, min(10, sleep_q)), journal, steps, active_kcal),
+                    (ds, max(1, min(10, mood)), max(1, min(10, energy)), max(0.0, min(24.0, sleep_h)), max(1, min(10, sleep_q)), journal, steps, active_kcal, screen_time_min),
                 )
                 applied.append(f"health checkin ({steps} steps, {active_kcal} active kcal, {sleep_h}h sleep)")
 
@@ -2213,6 +2267,33 @@ async def api_integrations_ingest(
                 )
                 applied.append(f"weight {wkg}kg")
 
+        elif ingest_type == "screen_time":
+            mins = data.get("minutes") if data.get("minutes") is not None else data.get("screen_time_min")
+            screen_time_min = max(0, int(round(float(mins or 0))))
+            cur_ci = conn.execute(
+                "SELECT mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal FROM checkins WHERE date = ?",
+                (ds,),
+            ).fetchone()
+            conn.execute(
+                """
+                INSERT INTO checkins (date, mood, energy, sleep_hours, sleep_quality, journal, steps, active_kcal, screen_time_min, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(date) DO UPDATE SET screen_time_min = excluded.screen_time_min, updated_at = datetime('now')
+                """,
+                (
+                    ds,
+                    int(cur_ci["mood"] if cur_ci else 7),
+                    int(cur_ci["energy"] if cur_ci else 7),
+                    float(cur_ci["sleep_hours"] if cur_ci else 7.5),
+                    int(cur_ci["sleep_quality"] if cur_ci else 7),
+                    str(cur_ci["journal"] if cur_ci else ""),
+                    int(cur_ci["steps"] if cur_ci else 0),
+                    int(cur_ci["active_kcal"] if cur_ci else 0),
+                    screen_time_min,
+                ),
+            )
+            applied.append(f"screen time ({screen_time_min} min)")
+
         elif ingest_type == "study":
             mins = data.get("minutes") if data.get("minutes") is not None else data.get("duration_min")
             if mins is None and data.get("hours") is not None:
@@ -2249,36 +2330,46 @@ async def api_integrations_ingest(
             mode = str(data.get("mode") or "full").strip().lower()
             if mode not in ("full", "bare_minimum"):
                 mode = "full"
-            if completed:
-                conn.execute(
-                    """
-                    INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, ?)
-                    ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
-                    """,
-                    (int(row["id"]), ds, mode),
-                )
-            else:
-                conn.execute("DELETE FROM habit_logs WHERE habit_id = ? AND date = ?", (int(row["id"]), ds))
+            t_ach = 0 if mode == "bare_minimum" else 1
+            if data.get("tier") is not None:
+                t_ach = max(0, min(3, int(data["tier"])))
+            set_habit_completion(conn, int(row["id"]), ds, completed, mode, tier_achieved=t_ach)
             applied.append(f"habit '{row['title']}' -> {'done' if completed else 'unchecked'}")
 
         else:
             raise HTTPException(status_code=400, detail=f"Unsupported ingest type '{ingest_type}'")
 
-        auto_ticked, push_jobs = _evaluate_auto_tick_rules(conn, ds)
+        matched_routines, auto_ticked, push_jobs = _evaluate_auto_tick_rules(conn, ds)
+        sub_count = int(conn.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0] or 0)
         ver = bump_sync_version(conn)
 
+    evolved_habits = await asyncio.to_thread(check_and_evolve_habits, ds)
+    if evolved_habits:
+        with get_conn() as conn:
+            ver = bump_sync_version(conn)
+
     push_sent_total = 0
+    push_errors: list[str] = []
     for pj in push_jobs:
         try:
-            sent_cnt, _, _ = send_web_push_to_all(
+            sent_cnt, sub_cnt, msg = send_web_push_to_all(
                 pj["title"],
                 pj["body"],
                 url="/",
                 tag=pj["tag"],
             )
             push_sent_total += int(sent_cnt or 0)
-        except Exception:
-            pass
+            if int(sub_cnt or 0) == 0:
+                push_errors.append(msg or "No subscribed devices yet")
+            elif int(sent_cnt or 0) == 0 or (msg and msg != "OK"):
+                push_errors.append(msg or "Web Push failed")
+        except Exception as exc:  # noqa: BLE001
+            push_errors.append(f"{type(exc).__name__}: {exc}")
+
+    if not push_jobs and sub_count == 0:
+        push_errors.append("No subscribed devices yet (tap Enable Push Notifications in Assistant on your iPhone/iPad)")
+
+    push_error = " | ".join(dict.fromkeys(e for e in push_errors if e)) or None
 
     response.headers["X-Sync-Version"] = ver
     return {
@@ -2286,29 +2377,82 @@ async def api_integrations_ingest(
         "type": ingest_type,
         "date": ds,
         "applied": applied,
+        "matched_routines": matched_routines,
         "auto_ticked": auto_ticked,
+        "evolved_habits": evolved_habits,
         "push_sent": push_sent_total,
+        "push_error": push_error,
         "version": ver,
     }
 
 
-def _evaluate_auto_tick_rules(conn: Any, ds: str) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Evaluate active auto_tick_rules for logical date `ds`, tick newly met habits, and queue unique daily push reports."""
-    rules = conn.execute(
-        """
-        SELECT r.id, r.metric, r.threshold, r.habit_id, r.enabled, r.last_notified_date,
-               h.title AS habit_title
-        FROM auto_tick_rules r
-        JOIN habits h ON h.id = r.habit_id AND h.active = 1
-        WHERE r.enabled = 1
-        ORDER BY r.id ASC
-        """
-    ).fetchall()
-    if not rules:
-        return [], []
+def _detect_highest_tier(
+    val: float,
+    metric_type: str,
+    dummy_t: float,
+    t1_t: float,
+    t2_t: float,
+    t3_t: float,
+) -> tuple[int | None, float]:
+    """Return (highest_tier_achieved 0..3 or None, threshold_hit)."""
+    if metric_type == "screen_time":
+        if val <= 0:
+            return None, 0.0
+        if t3_t > 0 and val <= t3_t:
+            return 3, t3_t
+        if t2_t > 0 and val <= t2_t:
+            return 2, t2_t
+        if t1_t > 0 and val <= t1_t:
+            return 1, t1_t
+        if dummy_t > 0 and val <= dummy_t:
+            return 0, dummy_t
+        return None, 0.0
 
-    ci_row = conn.execute("SELECT steps, active_kcal FROM checkins WHERE date = ?", (ds,)).fetchone()
+    if val <= 0:
+        return None, 0.0
+    if t3_t > 0 and val >= t3_t:
+        return 3, t3_t
+    if t2_t > 0 and val >= t2_t:
+        return 2, t2_t
+    if t1_t > 0 and val >= t1_t:
+        return 1, t1_t
+    if dummy_t > 0 and val >= dummy_t:
+        return 0, dummy_t
+    return None, 0.0
+
+
+def _evaluate_auto_tick_rules(conn: Any, ds: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]]]:
+    """Evaluate unified 4-level targets, bound auto_tick_rules, and keyword-matched routines for logical date `ds`."""
+    active_habits = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT id, title, log_category, metric_type, dummy_target, tier1_target, tier2_target, tier3_target
+            FROM habits WHERE active = 1 ORDER BY sort_order ASC, id ASC
+            """
+        ).fetchall()
+    ]
+    active_by_id = {int(h["id"]): h for h in active_habits}
+
+    all_rules = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, metric, threshold, habit_id, enabled, last_notified_date FROM auto_tick_rules ORDER BY id ASC"
+        ).fetchall()
+    ]
+    settings_rows = conn.execute(
+        "SELECT key, value FROM settings WHERE key IN ('steps_routine_id', 'steps_threshold') OR key LIKE 'autotick_notif:%'"
+    ).fetchall()
+    s_map = {str(r["key"]): str(r["value"] or "") for r in settings_rows}
+    steps_routine_id = s_map.get("steps_routine_id", "").strip()
+    try:
+        default_steps_thresh = max(1.0, float(s_map.get("steps_threshold") or 7000))
+    except (TypeError, ValueError):
+        default_steps_thresh = 7000.0
+
+    ci_row = conn.execute("SELECT steps, active_kcal, screen_time_min FROM checkins WHERE date = ?", (ds,)).fetchone()
     steps = int(ci_row["steps"] or 0) if ci_row else 0
+    screen_time_min = int(ci_row["screen_time_min"] or 0) if ci_row else 0
     study_row = conn.execute(
         "SELECT COALESCE(SUM(duration_min), 0) AS smin FROM study_logs WHERE date = ?", (ds,)
     ).fetchone()
@@ -2320,67 +2464,184 @@ def _evaluate_auto_tick_rules(conn: Any, ds: str) -> tuple[list[dict[str, Any]],
     total_cal = int(nut_row["cals"] or 0) if nut_row else 0
     total_prot = float(nut_row["prot"] or 0.0) if nut_row else 0.0
 
+    logs_by_hid = {
+        int(r["habit_id"]): {
+            "completed": bool(r["completed"]),
+            "tier_achieved": int(r["tier_achieved"] if r["tier_achieved"] is not None else 1),
+            "mode": str(r["mode"] or "full"),
+        }
+        for r in conn.execute(
+            "SELECT habit_id, completed, COALESCE(tier_achieved, 1) AS tier_achieved, COALESCE(mode, 'full') AS mode FROM habit_logs WHERE date = ?",
+            (ds,),
+        ).fetchall()
+    }
+
+    RULE_TO_UNIFIED = {
+        "steps": "steps",
+        "study_min": "study_minutes",
+        "protein_g": "protein_g",
+        "calories_under": "calories_under",
+    }
+    TIER_NAMES = {0: "Dummy", 1: "Tier 1", 2: "Tier 2", 3: "Tier 3"}
+
+    # Map habit_id -> evaluation spec (priority: explicit rule > steps_routine_id > metric_type > keyword)
+    candidates: dict[int, dict[str, Any]] = {}
+    paused_rule_pairs: set[tuple[int, str]] = set()
+    for r in all_rules:
+        hid = int(r["habit_id"])
+        rmet = str(r["metric"] or "").strip()
+        um = RULE_TO_UNIFIED.get(rmet, rmet)
+        if not bool(r.get("enabled")):
+            paused_rule_pairs.add((hid, um))
+            continue
+        if hid in active_by_id:
+            candidates[hid] = {
+                "habit": active_by_id[hid],
+                "metric": um,
+                "rule": r,
+                "source": "rule",
+            }
+
+    for h in active_habits:
+        hid = int(h["id"])
+        if hid in candidates:
+            continue
+        htitle = str(h.get("title") or "")
+        cfg_m = str(h.get("metric_type") or "manual").strip().lower()
+        is_step_id = bool(steps_routine_id and str(hid) == steps_routine_id)
+        inferred_m = infer_habit_metric_type(htitle)
+        resolved_m = "steps" if is_step_id else (cfg_m if cfg_m != "manual" else inferred_m)
+        if resolved_m == "manual" or (hid, resolved_m) in paused_rule_pairs:
+            continue
+        src = "steps_routine_id" if is_step_id else ("metric_type" if cfg_m != "manual" else "keyword")
+        candidates[hid] = {
+            "habit": h,
+            "metric": resolved_m,
+            "rule": None,
+            "source": src,
+        }
+
+    matched_routines: list[dict[str, Any]] = []
     ticked: list[dict[str, Any]] = []
     push_jobs: list[dict[str, str]] = []
 
-    for rr in rules:
-        r = dict(rr)
-        metric = str(r["metric"] or "").strip()
-        thresh = float(r["threshold"] or 0.0)
-        hid = int(r["habit_id"])
-        htitle = str(r["habit_title"] or "Routine")
-        met = False
+    for hid, spec in candidates.items():
+        h = spec["habit"]
+        htitle = str(h.get("title") or "Routine")
+        mtype = spec["metric"]
+        rule = spec["rule"]
+
+        d_t = float(h.get("dummy_target") or 0.0)
+        t1_t = float(h.get("tier1_target") or 0.0)
+        t2_t = float(h.get("tier2_target") or 0.0)
+        t3_t = float(h.get("tier3_target") or 0.0)
+
+        cur_log = logs_by_hid.get(hid, {"completed": False, "tier_achieved": 0, "mode": "full"})
+        cur_done = bool(cur_log["completed"])
+        cur_tier = int(cur_log["tier_achieved"]) if cur_done else -1
+
+        detected_tier: int | None = None
+        target_hit = 0.0
+        cur_val: float | int = 0
         val_txt = ""
-        if metric == "steps":
-            met = steps >= thresh
-            val_txt = f"{steps:,} steps"
-        elif metric == "study_min":
-            met = study_min >= thresh
-            val_txt = f"{study_min} min study"
-        elif metric == "protein_g":
-            met = total_prot >= thresh
-            val_txt = f"{round(total_prot, 1):g}g protein"
-        elif metric == "calories_under":
-            met = total_cal > 0 and total_cal <= thresh
-            val_txt = f"{total_cal:,} kcal (≤ {int(round(thresh)):,} kcal)"
 
-        if not met:
-            continue
+        if mtype == "calories_under":
+            cur_val = total_cal
+            thresh = float(rule["threshold"] if rule else 2100.0)
+            if total_cal > 0 and total_cal <= thresh:
+                detected_tier = 1
+                target_hit = thresh
+            val_txt = f"{total_cal:,} kcal logged"
+        else:
+            if mtype == "steps":
+                cur_val = steps
+                val_txt = f"{steps:,} steps"
+                if not any(v > 0 for v in (d_t, t1_t, t2_t, t3_t)):
+                    if rule:
+                        r_th = float(rule["threshold"])
+                        d_t, t1_t, t2_t, t3_t = round(r_th * 0.35), r_th, round(r_th * 1.25), round(r_th * 1.5)
+                    elif spec["source"] == "steps_routine_id" and default_steps_thresh != 7000.0:
+                        d_t, t1_t, t2_t, t3_t = 2000.0, 5000.0, default_steps_thresh, max(10000.0, default_steps_thresh * 1.4)
+                    else:
+                        d_t, t1_t, t2_t, t3_t = DEFAULT_METRIC_LADDERS["steps"]
+            elif mtype == "study_minutes":
+                cur_val = study_min
+                val_txt = f"{study_min} min study"
+                if not any(v > 0 for v in (d_t, t1_t, t2_t, t3_t)):
+                    if rule:
+                        r_th = float(rule["threshold"])
+                        d_t, t1_t, t2_t, t3_t = max(10.0, round(r_th * 0.3)), r_th, round(r_th * 1.5), round(r_th * 2.0)
+                    else:
+                        d_t, t1_t, t2_t, t3_t = DEFAULT_METRIC_LADDERS["study_minutes"]
+            elif mtype == "protein_g":
+                cur_val = round(total_prot, 1)
+                val_txt = f"{round(total_prot, 1):g}g protein"
+                if not any(v > 0 for v in (d_t, t1_t, t2_t, t3_t)):
+                    if rule:
+                        r_th = float(rule["threshold"])
+                        d_t, t1_t, t2_t, t3_t = round(r_th * 0.5), r_th, round(r_th * 1.15), round(r_th * 1.3)
+                    else:
+                        d_t, t1_t, t2_t, t3_t = DEFAULT_METRIC_LADDERS["protein_g"]
+            elif mtype == "screen_time":
+                cur_val = screen_time_min
+                val_txt = f"{screen_time_min} min screen time"
+                if not any(v > 0 for v in (d_t, t1_t, t2_t, t3_t)):
+                    d_t, t1_t, t2_t, t3_t = DEFAULT_METRIC_LADDERS["screen_time"]
 
-        hl = conn.execute(
-            "SELECT completed FROM habit_logs WHERE habit_id = ? AND date = ?", (hid, ds)
-        ).fetchone()
-        already_done = bool(hl and hl["completed"])
-        if already_done:
-            continue
+            detected_tier, target_hit = _detect_highest_tier(float(cur_val), mtype, d_t, t1_t, t2_t, t3_t)
 
-        conn.execute(
-            """
-            INSERT INTO habit_logs (habit_id, date, completed, mode) VALUES (?, ?, 1, 'full')
-            ON CONFLICT(habit_id, date) DO UPDATE SET completed = 1, mode = excluded.mode
-            """,
-            (hid, ds),
-        )
-        ticked.append({
-            "rule_id": int(r["id"]),
+        matched_routines.append({
             "habit_id": hid,
             "habit_title": htitle,
-            "metric": metric,
+            "metric": mtype,
+            "source": spec["source"],
+            "ladder": {"dummy": d_t, "tier1": t1_t, "tier2": t2_t, "tier3": t3_t},
+            "current_value": cur_val,
+            "detected_tier": detected_tier,
+            "threshold_met": detected_tier is not None,
+            "already_completed": cur_done,
+            "previous_tier_achieved": cur_tier if cur_done else None,
+        })
+
+        if detected_tier is None:
+            continue
+        if cur_done and detected_tier <= cur_tier:
+            continue
+
+        new_mode = "bare_minimum" if detected_tier == 0 else "full"
+        set_habit_completion(conn, hid, ds, True, new_mode, tier_achieved=detected_tier, metric_value=float(cur_val))
+        tier_lbl = TIER_NAMES.get(detected_tier, f"Tier {detected_tier}")
+        targ_fmt = format_metric_target(target_hit, mtype) or f"{target_hit:g}"
+        targ_num = f"{int(round(target_hit)):,}" if abs(target_hit - round(target_hit)) < 0.05 else f"{target_hit:g}"
+
+        ticked.append({
+            "rule_id": int(rule["id"]) if rule else None,
+            "habit_id": hid,
+            "habit_title": htitle,
+            "metric": mtype,
+            "tier_achieved": detected_tier,
+            "tier_label": tier_lbl,
+            "target_hit": target_hit,
             "value_text": val_txt,
         })
 
-        if str(r.get("last_notified_date") or "") != ds:
+        notif_key = f"autotick_notif:{hid}"
+        notif_val = f"{ds}:{detected_tier}"
+        if s_map.get(notif_key) != notif_val:
+            s_map[notif_key] = notif_val
             conn.execute(
-                "UPDATE auto_tick_rules SET last_notified_date = ? WHERE id = ?",
-                (ds, int(r["id"])),
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (notif_key, notif_val),
             )
+            if rule:
+                conn.execute("UPDATE auto_tick_rules SET last_notified_date = ? WHERE id = ?", (ds, int(rule["id"])))
             push_jobs.append({
-                "title": "✅ Goal Hit: Routine Auto-Ticked",
-                "body": f"✅ Goal Hit: {val_txt} logged! Your '{htitle}' routine has been automatically ticked.",
-                "tag": f"autotick-{r['id']}-{ds}",
+                "title": f"🔥 {htitle} — {tier_lbl} Auto-Completed!",
+                "body": f"🔥 {val_txt} logged — {tier_lbl} ({targ_num}) auto-completed!",
+                "tag": f"autotick-{hid}-{ds}-t{detected_tier}",
             })
 
-    return ticked, push_jobs
+    return matched_routines, ticked, push_jobs
 
 
 class AutoTickRuleCreate(BaseModel):
@@ -2416,6 +2677,15 @@ def create_auto_tick_rule_api(
             "INSERT INTO auto_tick_rules (metric, threshold, habit_id, enabled) VALUES (?, ?, ?, ?)",
             (payload.metric, round(float(payload.threshold), 1), payload.habit_id, 1 if payload.enabled else 0),
         )
+        if payload.metric == "steps" and payload.enabled:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('steps_routine_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(payload.habit_id),),
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('steps_threshold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(int(round(payload.threshold))),),
+            )
         new_id = int(cur.lastrowid) if cur.lastrowid else 0
         rules = get_auto_tick_rules(conn)
         rule = next((r for r in rules if int(r["id"]) == new_id), None)
@@ -2444,6 +2714,15 @@ def patch_auto_tick_rule_api(
             "UPDATE auto_tick_rules SET enabled = ?, threshold = ?, habit_id = ? WHERE id = ?",
             (enabled, thresh, hid, rule_id),
         )
+        if str(row["metric"]) == "steps" and enabled:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('steps_routine_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(hid),),
+            )
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('steps_threshold', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(int(round(thresh))),),
+            )
         rules = get_auto_tick_rules(conn)
         rule = next((r for r in rules if int(r["id"]) == rule_id), None)
         ver = bump_sync_version(conn)

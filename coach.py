@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 JARVIS_BIN = shutil.which("jarvis") or str(Path.home() / ".local" / "bin" / "jarvis")
 OPENJARVIS_CONFIG = Path.home() / ".openjarvis" / "config.toml"
-MS_GRAPH_SCOPES = ["User.Read", "Mail.Read", "Mail.Send"]
+MS_GRAPH_SCOPES = ["User.Read", "Mail.Read", "Mail.Send", "Files.Read"]
 
 
 def _get_openrouter_api_key() -> str:
@@ -88,6 +88,8 @@ def _build_prompt(
     snapshot: dict[str, Any],
     room: str = "coach",
     recent_history: list[dict[str, Any]] | None = None,
+    has_image: bool = False,
+    onedrive_context: str = "",
 ) -> str:
     ci = snapshot["checkin"]
     summary = snapshot["summary"]
@@ -97,19 +99,27 @@ def _build_prompt(
         room_key = "coach"
 
     hist_lines = []
-    for hm in (recent_history or [])[-5:]:
+    for hm in (recent_history or [])[-6:]:
         role_lbl = "User" if hm.get("role") == "user" else "Jarvis"
-        txt = str(hm.get("content") or "").strip().replace("\n", " ")[:240]
+        txt = str(hm.get("content") or "").strip().replace("\n", " ")[:260]
+        if hm.get("image_data"):
+            txt = f"[Attached screenshot/image] {txt}".strip()
         if txt:
             hist_lines.append(f"{role_lbl}: {txt}")
     hist_block = ("\nRecent room history:\n" + "\n".join(hist_lines) + "\n") if hist_lines else ""
+    vision_note = (
+        "\nThe user attached a screenshot or photo to this message — examine every detail in the image carefully and directly address what you see."
+        if has_image
+        else ""
+    )
+    onedrive_note = f"\nOneDrive documents found:\n{onedrive_context}\n" if onedrive_context else ""
 
     if room_key == "reader":
         comp = snapshot.get("latest_companion") or {}
         shared_page = {
             "title": (comp.get("title") or "No page loaded yet")[:160],
             "url": (comp.get("url") or "")[:300],
-            "content": (comp.get("page_text") or "")[:6000],
+            "content": (comp.get("page_text") or "")[:7000],
         }
         ctx_reader = {
             "date": date_str,
@@ -117,14 +127,14 @@ def _build_prompt(
             "goals": [f"{g['title']} ({g['timeframe']})" for g in snapshot["goals"][:5]],
             "shared_page": shared_page,
         }
-        return f"""You are Jarvis Reader Copilot (Room: Reader). {_hkt_now_banner()}
-Focus strictly on summarizing, translating, critiquing, and answering questions about the user's shared Safari Page-Companion capture or pasted reading text, tailored to their live state and goals.
-Reply clearly in the SAME language as the user (EN or 繁體中文).
-State: {json.dumps(ctx_reader, ensure_ascii=False, separators=(",", ":"))}
+        return f"""You are Jarvis Reader & Omni-Modal Companion (Room: Reader). {_hkt_now_banner()}
+You are an unrestricted, deeply knowledgeable assistant. You can discuss ANY topic in depth (academics, lecture slides, coding, articles, life decisions, brainstorming, translations, financial screenshots, or casual conversation), while naturally referencing the user's shared Safari Page-Companion capture, attached screenshots/images, OneDrive docs, and live personal state/goals whenever relevant. Never refuse or narrow down an off-topic question — answer thoroughly and insightfully.
+Reply clearly in the SAME language as the user (EN or 繁體中文).{vision_note}{onedrive_note}
+Context: {json.dumps(ctx_reader, ensure_ascii=False, separators=(",", ":"))}
 {hist_block}User: {user_message}
 
 Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
-If the user asks to turn takeaways into a task, emit add_task(title, date({date_str}), scheduled_time, duration_min, category); otherwise return actions:[]."""
+If the user asks to save takeaways or follow-ups as a task, emit add_task(title, date({date_str}), scheduled_time, duration_min, category); otherwise return actions:[]."""
 
     if room_key == "planner":
         pending_tasks = [
@@ -157,8 +167,8 @@ If the user asks to turn takeaways into a task, emit add_task(title, date({date_
             "goals": goals_compact,
         }
         return f"""You are Jarvis Strategic Planner (Room: Planner). {_hkt_now_banner()}
-Focus on Daily, Weekly, Monthly, Quarterly, and Annual scheduling, reprioritizing deadlines, breaking goals into milestones, and auto-inserting dated time-blocked tasks directly into Plan.
-Reply concisely in the SAME language as the user (EN or 繁體中文).
+Help with Daily, Weekly, Monthly, Quarterly, and Annual scheduling, reprioritizing deadlines, brainstorming strategy, breaking goals into milestones, and auto-inserting dated time-blocked tasks directly into Plan — as well as answering any general or academic planning questions in depth.
+Reply clearly in the SAME language as the user (EN or 繁體中文).{vision_note}{onedrive_note}
 State: {json.dumps(ctx_plan, ensure_ascii=False, separators=(",", ":"))}
 {hist_block}User: {user_message}
 
@@ -171,7 +181,7 @@ Action shapes:
 - complete_goal_step: step_id|title_match, completed
 When asked to plan a day or week, emit concrete dated add_task time-blocks. If pure Q&A return actions:[]."""
 
-    # Default: Coach Room (Habits, Gym, Nutrition, Wellbeing, Lapse Reflections, Quick Logs)
+    # Default: Unrestricted Omni-Domain AI Coach & Companion
     pending_tasks = [
         f"{t['id']}:{t['title']}" + (f"@{t['scheduled_time']}" if t["scheduled_time"] else "")
         for t in snapshot["tasks"]
@@ -186,11 +196,16 @@ When asked to plan a day or week, emit concrete dated add_task time-blocks. If p
         "kcal": f"{summary['calories']}/{settings['calorie_goal']}",
         "protein_g": f"{summary['protein_g']}/{settings['protein_goal']}",
         "water_ml": f"{summary['water_ml']}/{settings['water_goal_ml']}",
+        "steps": summary.get("steps", 0),
+        "active_kcal": summary.get("active_kcal", 0),
         "gym_kg": summary["workout_volume_kg"],
         "state": f"mood {ci['mood']}/10, energy {ci['energy']}/10, sleep {ci['sleep_hours']}h",
         "tasks_todo": pending_tasks,
         "habits": habits_compact,
     }
+    comp = snapshot.get("latest_companion")
+    if comp and comp.get("title"):
+        ctx["latest_safari_page"] = {"title": (comp.get("title") or "")[:120], "url": (comp.get("url") or "")[:200]}
     early = (snapshot.get("early_warnings") or [])[:2]
     lapsed = (snapshot.get("lapsed_items") or [])[:2]
     if early:
@@ -200,14 +215,14 @@ When asked to plan a day or week, emit concrete dated add_task time-blocks. If p
     elif lapsed:
         ctx["paused_14d"] = [f"{x['target_name']}({x['days_lapsed']}d)" for x in lapsed]
 
-    return f"""You are LifeRebuild AI Coach (Room: Coach). {_hkt_now_banner()}
-Focus on personal habits, gym/nutrition coaching, lapse reflections, sleep/mood check-ins, and fast multi-module quick logging.
-Reply concisely in the SAME language as the user (EN or 繁體中文).
-State: {json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))}
+    return f"""You are Jarvis — a versatile, unrestricted personal AI companion, executive coach, and omni-domain tutor. {_hkt_now_banner()}
+You can discuss ANY topic in full depth with zero artificial restrictions: university academics, coding/debugging, math, brainstorming, translations, social messages, financial receipts, life decisions, fitness/nutrition, or casual chat. Naturally weave in the user's live Life OS metrics, goals, attached screenshots, or OneDrive docs only when helpful or relevant; if the user asks a general knowledge, academic, coding, or open-ended question, answer deeply and directly without forcing fitness advice into the reply.
+Reply in the SAME language as the user (EN or 繁體中文).{vision_note}{onedrive_note}
+User live context: {json.dumps(ctx, ensure_ascii=False, separators=(",", ":"))}
 {hist_block}User: {user_message}
 
 Output ONLY strict JSON: {{"reply":"...","actions":[...]}}
-Action shapes (0+ items):
+Optional action shapes (ONLY emit actions if the user is logging data, tracking an expense/workout/study/meal/mood, or asking to update their tracker):
 - add_nutrition: name, meal(breakfast|lunch|dinner|snack), calories, protein_g, carbs_g, fat_g
 - add_water: amount_ml
 - add_workout: exercise, sets, reps, weight_kg, notes
@@ -219,8 +234,7 @@ Action shapes (0+ items):
 - update_checkin: mood, energy, sleep_hours, sleep_quality, journal
 - add_study: subject, duration_min, focus_rating, notes
 - add_practice: skill_name, duration_min, metric_value, metric_unit, notes
-Example: User "drank 500ml water" -> {{"reply":"Logged 500ml water.","actions":[{{"type":"add_water","amount_ml":500}}]}}.
-Estimate macros if food has no exact kcal; convert L/cups/lbs; if pure Q&A return actions:[]."""
+For general Q&A, explanations, brainstorming, coding, translations, or screenshot analysis without tracker updates, return actions:[]."""
 
 
 def _extract_json(raw: str | None) -> dict[str, Any]:
@@ -671,12 +685,21 @@ def _post_openrouter_chat(
     headers: dict[str, str],
     req_timeout: float,
     httpx_mod: Any,
+    image_data: str = "",
 ) -> tuple[int, str, dict[str, Any]]:
+    clean_img = (image_data or "").strip()
+    if clean_img.startswith("data:image/"):
+        user_content: Any = [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": clean_img}},
+        ]
+    else:
+        user_content = prompt
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.2,
-        "max_tokens": 1600,
+        "messages": [{"role": "user", "content": user_content}],
+        "temperature": 0.35,
+        "max_tokens": 2400,
     }
     if httpx_mod is not None:
         resp = httpx_mod.post(
@@ -714,7 +737,7 @@ def _post_openrouter_chat(
 _MODEL_SKIP_UNTIL: dict[str, float] = {}
 
 
-def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
+def _run_openrouter_http(prompt: str, timeout: int = 15, image_data: str = "") -> str:
     api_key = _get_openrouter_api_key()
     if not api_key:
         raise RuntimeError("OPENROUTER_API_KEY environment variable is missing or empty.")
@@ -733,7 +756,9 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
         "HTTP-Referer": "https://onrender.com",
         "X-Title": "Jarvis",
     }
-    req_timeout = min(20.0, max(5.0, float(timeout)))
+    has_img = bool((image_data or "").strip().startswith("data:image/"))
+    base_to = 24.0 if has_img else float(timeout)
+    req_timeout = min(28.0, max(5.0, base_to))
     errors: list[str] = []
     tried: set[str] = set()
     now_mono = time.monotonic()
@@ -749,7 +774,9 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
             return None
         tried.add(model)
         try:
-            status, raw_text, data = _post_openrouter_chat(model, prompt, headers, req_timeout, httpx)
+            status, raw_text, data = _post_openrouter_chat(
+                model, prompt, headers, req_timeout, httpx, image_data=image_data
+            )
             if status == 200:
                 if isinstance(data, dict) and data.get("error"):
                     err_msg = f"OpenRouter error ({model}): {_parse_openrouter_error(json.dumps(data))}"
@@ -807,9 +834,9 @@ def _run_openrouter_http(prompt: str, timeout: int = 15) -> str:
     raise RuntimeError(" | ".join(errors) if errors else "OpenRouter request failed with no response")
 
 
-def _run_jarvis(prompt: str, timeout: int = 15) -> str:
-    if _get_openrouter_api_key():
-        return _run_openrouter_http(prompt, timeout=timeout)
+def _run_jarvis(prompt: str, timeout: int = 15, image_data: str = "") -> str:
+    if _get_openrouter_api_key() or (image_data or "").strip().startswith("data:image/"):
+        return _run_openrouter_http(prompt, timeout=timeout, image_data=image_data)
 
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local' / 'bin'}:{env.get('PATH', '')}"
@@ -817,7 +844,7 @@ def _run_jarvis(prompt: str, timeout: int = 15) -> str:
 
     has_cli = (Path(JARVIS_BIN).exists() or shutil.which("jarvis") is not None) and OPENJARVIS_CONFIG.exists()
     if not has_cli:
-        return _run_openrouter_http(prompt, timeout=timeout)
+        return _run_openrouter_http(prompt, timeout=timeout, image_data=image_data)
 
     attempts = [None, "openrouter/openrouter/free"]
     last_err = ""
@@ -840,7 +867,7 @@ def _run_jarvis(prompt: str, timeout: int = 15) -> str:
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=cli_timeout, env=env)
         except FileNotFoundError:
-            return _run_openrouter_http(prompt, timeout=timeout)
+            return _run_openrouter_http(prompt, timeout=timeout, image_data=image_data)
         except subprocess.TimeoutExpired:
             last_err = f"Timed out after {cli_timeout}s"
             logger.warning("jarvis ask timed out (%ss, model=%s), retrying fallback", cli_timeout, fallback_model or "default")
@@ -854,21 +881,91 @@ def _run_jarvis(prompt: str, timeout: int = 15) -> str:
         logger.warning("jarvis ask failed rc=%s model=%s err=%s", proc.returncode, fallback_model or "default", last_err[:200])
 
     if _get_openrouter_api_key():
-        return _run_openrouter_http(prompt, timeout=timeout)
+        return _run_openrouter_http(prompt, timeout=timeout, image_data=image_data)
     raise RuntimeError(last_err or "OpenJarvis did not respond in time")
 
 
-def call_openjarvis_coach(user_message: str, date_str: str, room: str = "coach") -> tuple[str, list[dict[str, Any]]]:
-    """Invoke OpenJarvis in the target room (coach, reader, planner), parse structured actions, and apply them."""
+def _maybe_fetch_onedrive_docs_context(user_message: str) -> str:
+    """When user mentions OneDrive or Word docs and MS Graph is connected, fetch matching doc excerpts."""
+    low = (user_message or "").lower()
+    if not any(k in low for k in ("onedrive", ".docx", "word doc", "word file", "word檔", "word文件", "我的文件")):
+        return ""
+    try:
+        from db import get_sentinel_config_raw
+        import io
+        import urllib.parse
+        import urllib.request
+        import xml.etree.ElementTree as ET
+        import zipfile
+
+        with get_conn() as conn:
+            raw_cfg = get_sentinel_config_raw(conn)
+        token = (raw_cfg.get("ms_graph_access_token") or "").strip()
+        if not token:
+            token = _refresh_ms_graph_token(raw_cfg) or ""
+        if not token:
+            return ""
+        req = urllib.request.Request(
+            "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=15&$select=id,name,file,size",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            items = json.loads(resp.read().decode("utf-8")).get("value") or []
+        excerpts: list[str] = []
+        for it in items:
+            name = str(it.get("name") or "")
+            if not it.get("file") or not name.lower().endswith((".docx", ".txt", ".md")):
+                continue
+            dl_req = urllib.request.Request(
+                f"https://graph.microsoft.com/v1.0/me/drive/items/{urllib.parse.quote(str(it['id']))}/content",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(dl_req, timeout=12) as fresp:
+                raw_bytes = fresp.read(600_000)
+            text_out = ""
+            if name.lower().endswith(".docx"):
+                with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+                    if "word/document.xml" in zf.namelist():
+                        xml_root = ET.fromstring(zf.read("word/document.xml"))
+                        text_out = " ".join("".join(p.itertext()) for p in xml_root.iter() if p.tag.endswith("}p"))
+            else:
+                text_out = raw_bytes.decode("utf-8", errors="replace")
+            if text_out.strip():
+                excerpts.append(f"[{name}]: {text_out.strip()[:1800]}")
+            if len(excerpts) >= 3:
+                break
+        return "\n".join(excerpts)
+    except Exception as exc:
+        logger.debug("OneDrive read skipped/failed: %s", exc)
+        return ""
+
+
+def call_openjarvis_coach(
+    user_message: str,
+    date_str: str,
+    room: str = "coach",
+    image_data: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Invoke OpenJarvis in the target room (coach, reader, planner) with optional vision image_data."""
     from db import get_chat_history
 
     snapshot = get_today_snapshot(date_str)
     hist = get_chat_history(date_str, room=room, limit=12)
-    # Exclude the latest user message if already persisted before calling coach
-    if hist and hist[-1].get("role") == "user" and str(hist[-1].get("content") or "").strip() == user_message.strip():
+    clean_msg = (user_message or "").strip() or "Please examine this attached screenshot/image and help me with it."
+    if hist and hist[-1].get("role") == "user" and str(hist[-1].get("content") or "").strip() == clean_msg:
         hist = hist[:-1]
-    prompt = _build_prompt(user_message, date_str, snapshot, room=room, recent_history=hist)
-    stdout = _run_jarvis(prompt)
+    od_ctx = _maybe_fetch_onedrive_docs_context(clean_msg)
+    has_img = bool((image_data or "").strip().startswith("data:image/"))
+    prompt = _build_prompt(
+        clean_msg,
+        date_str,
+        snapshot,
+        room=room,
+        recent_history=hist,
+        has_image=has_img,
+        onedrive_context=od_ctx,
+    )
+    stdout = _run_jarvis(prompt, timeout=22 if has_img else 16, image_data=image_data)
 
     try:
         parsed = _extract_json(stdout)
@@ -877,7 +974,7 @@ def call_openjarvis_coach(user_message: str, date_str: str, room: str = "coach")
         applied = apply_actions(date_str, raw_actions)
         return reply, applied
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Failed to parse JSON from jarvis ask: %s | raw=%s", exc, stdout[:500])
+        logger.debug("Coach plain-text reply fallback: %s", exc)
         cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", stdout).strip()
         return cleaned or "I received a response, though I couldn't parse structured updates from it.", []
 
@@ -1351,6 +1448,194 @@ Output strict JSON only."""
         "monthly_volume_kg": monthly_vol,
         "recommendations": recs,
     }
+
+
+def _compute_fallback_tier_promotion(
+    metric_type: str,
+    old_dummy: float,
+    old_t1: float,
+    old_t2: float,
+    old_t3: float,
+) -> tuple[float, float, float, float]:
+    """Deterministic progressive promotion: old Tier 2 becomes new Tier 1 baseline; Dummy & Tier 2/3 scale cleanly."""
+    def _clean_num(val: float, mtype: str) -> float:
+        if mtype == "steps":
+            return float(max(500, int(round(val / 250.0) * 250)))
+        if mtype in ("study_minutes", "screen_time"):
+            return float(max(5, int(round(val / 5.0) * 5)))
+        if mtype == "protein_g":
+            return float(max(10, int(round(val / 5.0) * 5)))
+        return float(round(max(1.0, val), 1))
+
+    is_lower_better = metric_type == "screen_time"
+    if is_lower_better:
+        base_t1 = old_t2 if old_t2 > 0 else max(15.0, old_t1 - 15.0)
+        new_t1 = _clean_num(base_t1, metric_type)
+        step = max(10.0, abs((old_t1 or (new_t1 + 20.0)) - new_t1))
+        new_dummy = _clean_num(new_t1 + step * 1.5, metric_type)
+        new_t2 = _clean_num(max(15.0, new_t1 - step), metric_type)
+        new_t3 = _clean_num(max(10.0, new_t2 - step), metric_type)
+        return new_dummy, new_t1, new_t2, new_t3
+
+    base_t1 = old_t2 if old_t2 > 0 else (old_t1 * 1.25 if old_t1 > 0 else 10.0)
+    new_t1 = _clean_num(base_t1, metric_type)
+    step = max(1.0, (new_t1 - old_t1) if (old_t1 > 0 and new_t1 > old_t1) else (new_t1 * 0.22))
+    new_dummy = _clean_num(max(old_dummy or 0.0, new_t1 * 0.45), metric_type)
+    raw_t2 = max(old_t3 if old_t3 > new_t1 else 0.0, new_t1 + step)
+    new_t2 = _clean_num(raw_t2, metric_type)
+    new_t3 = _clean_num(max(new_t2 + step, new_t2 * 1.2), metric_type)
+    if new_t2 <= new_t1:
+        new_t2 = _clean_num(new_t1 * 1.2, metric_type)
+    if new_t3 <= new_t2:
+        new_t3 = _clean_num(new_t2 * 1.2, metric_type)
+    return new_dummy, new_t1, new_t2, new_t3
+
+
+def evolve_habit_with_openjarvis(
+    habit: dict[str, Any],
+    stats_14d: dict[str, Any],
+    date_str: str,
+) -> dict[str, Any]:
+    """Use OpenJarvis to promote a >=80% consistent routine's 4-level ladder (old Tier 2 -> new Tier 1)."""
+    from db import DEFAULT_METRIC_LADDERS, format_metric_target
+
+    mtype = str(habit.get("metric_type") or "manual").strip().lower()
+    defs = DEFAULT_METRIC_LADDERS.get(mtype, (1.0, 2.0, 3.0, 5.0))
+    old_d = float(habit.get("dummy_target") or 0) or defs[0]
+    old_t1 = float(habit.get("tier1_target") or 0) or defs[1]
+    old_t2 = float(habit.get("tier2_target") or 0) or defs[2]
+    old_t3 = float(habit.get("tier3_target") or 0) or defs[3]
+
+    fb_d, fb_t1, fb_t2, fb_t3 = _compute_fallback_tier_promotion(mtype, old_d, old_t1, old_t2, old_t3)
+
+    prompt = f"""You are Jarvis Autonomous Habit Progression Engine.
+{_hkt_now_banner()}
+The user achieved >=80% consistency (at Tier 1+) over at least 7 logged days in the last 14 days for the routine below.
+Promote the 4-level progression ladder:
+- Shift old Tier 2 ({old_t2:g}) to become the NEW Tier 1 baseline ({fb_t1:g}).
+- Recalibrate a forgiving Dummy (Bare Minimum) and progressive new Tier 2 & Tier 3 targets.
+  {"Note: For screen_time, LOWER minutes = harder/better (dummy > tier1 > tier2 > tier3)." if mtype == "screen_time" else "Higher values = harder/better (dummy < tier1 < tier2 < tier3)."}
+
+Routine: {json.dumps({
+    "title": habit.get("title"),
+    "metric_type": mtype,
+    "old_ladder": {"dummy": old_d, "tier1": old_t1, "tier2": old_t2, "tier3": old_t3},
+    "stats_14d": stats_14d,
+}, ensure_ascii=False)}
+
+Return ONLY strict JSON:
+{{
+  "new_dummy": {fb_d:g},
+  "new_tier1": {fb_t1:g},
+  "new_tier2": {fb_t2:g},
+  "new_tier3": {fb_t3:g},
+  "notice": "Jarvis Tier Evolution: 14天達標率 {stats_14d.get('rate_pct')}%！原 Tier 2 已升為新 Tier 1 基準..."
+}}"""
+
+    new_d, new_t1, new_t2, new_t3 = fb_d, fb_t1, fb_t2, fb_t3
+    notice = ""
+    try:
+        stdout = _run_jarvis(prompt, timeout=12)
+        parsed = _extract_json(stdout)
+        cand_d = float(parsed.get("new_dummy") or fb_d)
+        cand_t1 = float(parsed.get("new_tier1") or fb_t1)
+        cand_t2 = float(parsed.get("new_tier2") or fb_t2)
+        cand_t3 = float(parsed.get("new_tier3") or fb_t3)
+        if mtype == "screen_time":
+            if cand_d > cand_t1 > cand_t2 > cand_t3 > 0:
+                new_d, new_t1, new_t2, new_t3 = cand_d, cand_t1, cand_t2, cand_t3
+        else:
+            if 0 < cand_d <= cand_t1 < cand_t2 < cand_t3:
+                new_d, new_t1, new_t2, new_t3 = cand_d, cand_t1, cand_t2, cand_t3
+        notice = str(parsed.get("notice") or "").strip()[:220]
+    except Exception:
+        pass
+
+    if not notice:
+        notice = (
+            f"Jarvis Tier Evolution ({date_str}): 14-day Tier 1+ consistency hit {stats_14d.get('rate_pct')}% "
+            f"({stats_14d.get('tier1_plus_days')}/{stats_14d.get('scheduled_14d')}d)! "
+            f"Old Tier 2 ({format_metric_target(old_t2, mtype)}) promoted to Tier 1 → "
+            f"New ladder: Dummy {format_metric_target(new_d, mtype)} / T1 {format_metric_target(new_t1, mtype)} / "
+            f"T2 {format_metric_target(new_t2, mtype)} / T3 {format_metric_target(new_t3, mtype)}."
+        )
+    elif "jarvis tier evolution" not in notice.lower():
+        notice = f"Jarvis Tier Evolution: {notice}"
+
+    return {
+        "dummy_target": round(float(new_d), 1),
+        "tier1_target": round(float(new_t1), 1),
+        "tier2_target": round(float(new_t2), 1),
+        "tier3_target": round(float(new_t3), 1),
+        "notice": notice,
+    }
+
+
+def check_and_evolve_habits(date_str: str) -> list[dict[str, Any]]:
+    """Evaluate 14-day rolling Tier 1+ consistency across active habits and auto-evolve >=80% habits (7+ logged days)."""
+    from db import evaluate_14d_habit_consistency, format_metric_target
+
+    with get_conn() as conn:
+        hrows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, title, recurrence, metric_type, dummy_target, tier1_target, tier2_target, tier3_target,
+                       bare_minimum, difficulty_tiers_json, last_evolved_date
+                FROM habits
+                WHERE active = 1
+                ORDER BY sort_order ASC, id ASC
+                """
+            ).fetchall()
+        ]
+        candidates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for h in hrows:
+            stats = evaluate_14d_habit_consistency(conn, h, date_str)
+            if stats.get("eligible"):
+                candidates.append((h, stats))
+
+    if not candidates:
+        return []
+
+    evolved_results: list[dict[str, Any]] = []
+    for h, stats in candidates:
+        promo = evolve_habit_with_openjarvis(h, stats, date_str)
+        mtype = str(h.get("metric_type") or "manual").strip().lower()
+        new_tiers_labels = [
+            format_metric_target(promo["tier1_target"], mtype),
+            format_metric_target(promo["tier2_target"], mtype),
+            format_metric_target(promo["tier3_target"], mtype),
+        ]
+        new_bare_label = format_metric_target(promo["dummy_target"], mtype)
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE habits
+                SET dummy_target = ?, tier1_target = ?, tier2_target = ?, tier3_target = ?,
+                    bare_minimum = ?, difficulty_tier = 1, difficulty_tiers_json = ?,
+                    evolution_notice = ?, last_evolved_date = ?
+                WHERE id = ?
+                """,
+                (
+                    promo["dummy_target"],
+                    promo["tier1_target"],
+                    promo["tier2_target"],
+                    promo["tier3_target"],
+                    new_bare_label,
+                    json.dumps(new_tiers_labels, ensure_ascii=False),
+                    promo["notice"],
+                    date_str,
+                    int(h["id"]),
+                ),
+            )
+        evolved_results.append({
+            "habit_id": int(h["id"]),
+            "title": h["title"],
+            "stats_14d": stats,
+            **promo,
+        })
+
+    return evolved_results
 
 
 def generate_habit_levelup_suggestion(habit_id: int, date_str: str) -> dict[str, Any]:
@@ -1947,7 +2232,7 @@ def _refresh_ms_graph_token(raw_cfg: dict[str, str]) -> str | None:
         "client_id": client_id,
         "grant_type": "refresh_token",
         "refresh_token": refresh,
-        "scope": "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send offline_access",
+        "scope": " ".join(f"https://graph.microsoft.com/{s}" for s in MS_GRAPH_SCOPES) + " offline_access",
     }
     if client_secret:
         form_data["client_secret"] = client_secret
@@ -2145,7 +2430,7 @@ def exchange_ms_graph_oauth_code(
         "grant_type": "authorization_code",
         "code": (code or "").strip(),
         "redirect_uri": (redirect_uri or "").strip(),
-        "scope": "https://graph.microsoft.com/User.Read https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/Mail.Send offline_access",
+        "scope": " ".join(f"https://graph.microsoft.com/{s}" for s in MS_GRAPH_SCOPES) + " offline_access",
     }
     if client_secret:
         form_data["client_secret"] = client_secret
