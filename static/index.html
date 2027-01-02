@@ -1281,11 +1281,35 @@
         <button class="icon-btn" type="button" data-close="habit-modal">×</button>
       </div>
       <form id="habit-modal-form" style="display:flex;flex-direction:column;gap:10px;">
-        <input id="hm-title" class="input input-full" type="text" placeholder="Routine title (e.g. Read)" required>
-        <input id="hm-bare" class="input input-full" type="text" placeholder="Bare-Minimum / Dummy version (optional, e.g. Read 2 pages)">
+        <input id="hm-title" class="input input-full" type="text" placeholder="Routine title (e.g. Walk 7,000 Steps, Read, Study)" required>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div>
+            <div class="section-label" style="margin-bottom:4px;">Auto-Detect Metric Type</div>
+            <select id="hm-metric-type" class="select input-full">
+              <option value="manual">Manual Check-Off</option>
+              <option value="steps">Steps (Apple Health)</option>
+              <option value="study_minutes">Study Minutes (LearnKata)</option>
+              <option value="protein_g">Protein Intake (g)</option>
+              <option value="screen_time">Screen Time Limit (min ≤)</option>
+            </select>
+          </div>
+          <div>
+            <div class="section-label" style="margin-bottom:4px;">Bare-Min Label</div>
+            <input id="hm-bare" class="input input-full" type="text" placeholder="e.g. 2,000 steps / 2 pages">
+          </div>
+        </div>
+        <div>
+          <div class="section-label" style="margin-bottom:4px;">4-Level Numeric Thresholds (Dummy → Tier 1 → Tier 2 → Tier 3)</div>
+          <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;">
+            <div><div style="font-size:0.65rem;color:var(--text-muted);margin-bottom:2px;">Dummy (0.6×)</div><input id="hm-dummy-num" class="input input-full tabular" type="number" min="0" step="any" placeholder="2000"></div>
+            <div><div style="font-size:0.65rem;color:var(--text-muted);margin-bottom:2px;">Tier 1 (1.0×)</div><input id="hm-tier1-num" class="input input-full tabular" type="number" min="0" step="any" placeholder="5000"></div>
+            <div><div style="font-size:0.65rem;color:var(--text-muted);margin-bottom:2px;">Tier 2 (1.2×)</div><input id="hm-tier2-num" class="input input-full tabular" type="number" min="0" step="any" placeholder="7000"></div>
+            <div><div style="font-size:0.65rem;color:var(--text-muted);margin-bottom:2px;">Tier 3 (1.4×)</div><input id="hm-tier3-num" class="input input-full tabular" type="number" min="0" step="any" placeholder="10000"></div>
+          </div>
+        </div>
         <div>
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-            <div class="section-label" style="margin:0;">Progressive Difficulty Tiers</div>
+            <div class="section-label" style="margin:0;">Progressive Difficulty Labels</div>
             <select id="hm-tier-sel" class="select" style="height:28px;font-size:0.76rem;padding:0 8px;">
               <option value="1">Active: Tier 1</option>
               <option value="2">Active: Tier 2</option>
@@ -1293,9 +1317,9 @@
             </select>
           </div>
           <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;">
-            <input id="hm-tier-1" class="input input-full" type="text" placeholder="Tier 1 (e.g. 2 pages)">
-            <input id="hm-tier-2" class="input input-full" type="text" placeholder="Tier 2 (e.g. 5 pages)">
-            <input id="hm-tier-3" class="input input-full" type="text" placeholder="Tier 3 (e.g. 15 pages)">
+            <input id="hm-tier-1" class="input input-full" type="text" placeholder="Tier 1 (e.g. 5,000 steps)">
+            <input id="hm-tier-2" class="input input-full" type="text" placeholder="Tier 2 (e.g. 7,000 steps)">
+            <input id="hm-tier-3" class="input input-full" type="text" placeholder="Tier 3 (e.g. 10,000 steps)">
           </div>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
@@ -1492,6 +1516,6 @@
   </div>
 
   <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
-  <script src="/static/app.js?v=20270101_v13"></script>
+  <script src="/static/app.js?v=20270101_v14"></script>
 </body>
 </html>

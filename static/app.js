@@ -875,9 +875,17 @@
     const studyLogs = data.study_logs || [];
     const practiceLogs = data.practice_logs || [];
 
+    const tierWeight = (h) => {
+      const t = h.tier_achieved != null ? Number(h.tier_achieved) : (h.log_mode === "bare_minimum" ? 0 : 1);
+      if (t <= 0) return 0.60;
+      if (t === 1) return 1.00;
+      if (t === 2) return 1.20;
+      return 1.40;
+    };
     const tasksDone = tasks.filter((t) => t.completed).length;
     const habitsDone = scheduled.filter((h) => h.completed).length;
     const habitsTotal = scheduled.length;
+    const habitPoints = scheduled.reduce((acc, h) => acc + (h.completed ? tierWeight(h) : 0), 0);
     const totalCal = nutrition.reduce((a, n) => a + Number(n.calories || 0), 0);
     const totalP = Math.round(nutrition.reduce((a, n) => a + Number(n.protein_g || 0), 0) * 10) / 10;
     const totalC = Math.round(nutrition.reduce((a, n) => a + Number(n.carbs_g || 0), 0) * 10) / 10;
@@ -890,13 +898,13 @@
     const waterGoal = Math.max(1, Number(settings.water_goal_ml || 2500));
     const woGoal = Math.max(1, Number(settings.workout_goal_volume || 4500) * 0.4);
     const taskRatio = tasks.length ? tasksDone / tasks.length : 1.0;
-    const habitRatio = habitsTotal ? habitsDone / habitsTotal : 1.0;
+    const habitRatio = habitsTotal ? Math.min(1.25, habitPoints / habitsTotal) : 1.0;
     const waterRatio = Math.min(1.0, totalWater / waterGoal);
     const calRatio = Math.min(1.0, totalCal / calGoal);
     const nutScore = totalCal <= calGoal * 1.15 ? calRatio : Math.max(0.5, 1.0 - (totalCal - calGoal * 1.15) / 1000);
     const woRatio = workouts.length ? Math.min(1.0, totalVol / woGoal) : 0.0;
     const healthScore = waterRatio * 0.35 + nutScore * 0.35 + woRatio * 0.30;
-    const lifeScore = Math.round(habitRatio * 40 + taskRatio * 30 + healthScore * 30);
+    const lifeScore = Math.min(100, Math.round(habitRatio * 40 + taskRatio * 30 + healthScore * 30));
 
     data.summary = {
       ...(data.summary || {}),
@@ -1193,6 +1201,7 @@
 
     $("dash-plan-meta").textContent = `${rDone + summary.tasks_done} of ${rTotal + summary.tasks_total} completed${lowOn ? " · Bare-Minimum Active" : ""}`;
 
+    const TIER_PILL_LABELS = { 0: "Dummy ✓", 1: "Tier 1 ✓", 2: "Tier 2 🔥", 3: "Tier 3 ⚡" };
     const rList = $("dash-routines-list");
     if (rList) {
       rList.innerHTML = scheduled_routines.length
@@ -1202,8 +1211,14 @@
               const activeText = lowOn && h.bare_minimum
                 ? h.bare_minimum
                 : hasTiers ? `${h.title} · T${h.difficulty_tier}: ${h.current_tier_label}` : h.title;
-              const subHint = lowOn && h.bare_minimum ? `Full: ${h.title}` : h.bare_minimum ? `Min: ${h.bare_minimum}` : recurrenceLabel(h.recurrence);
+              const subHint = lowOn && h.bare_minimum ? `Full: ${h.title}` : h.bare_minimum ? `Dummy: ${h.bare_minimum}` : recurrenceLabel(h.recurrence);
               const linkMeta = LOG_CAT_META[h.log_category];
+              const tierDoneBadge = h.completed
+                ? `<span class="badge ${Number(h.tier_achieved) >= 2 ? "badge-accent" : ""} tabular" style="font-size:0.68rem;">${esc(TIER_PILL_LABELS[Number(h.tier_achieved ?? 1)] || "Done ✓")}</span>`
+                : "";
+              const evoStrip = h.evolution_notice
+                ? `<div style="font-size:0.7rem;color:var(--accent);margin-top:2px;">★ ${esc(h.evolution_notice)}</div>`
+                : "";
               return `
             <div class="plan-row ${h.completed ? "done" : ""}">
               <span class="plan-time tabular">${h.scheduled_time ? esc(h.scheduled_time) : esc(h.routine_period)}</span>
@@ -1212,10 +1227,12 @@
                 <button class="check-btn ${h.completed ? "done" : ""}" type="button" data-habit-toggle="${h.id}" aria-label="Toggle routine">${h.completed ? "✓" : ""}</button>
                 <div style="min-width:0;flex:1;">
                   <div class="plan-title">${esc(activeText)}</div>
-                  <div class="routine-meta">${esc(subHint)}${linkMeta ? ` · ↗ ${esc(linkMeta.label)}` : ""}${h.log_mode === "bare_minimum" && h.completed ? " · Bare-Min ✓" : ""}</div>
+                  <div class="routine-meta">${esc(subHint)}${linkMeta ? ` · ↗ ${esc(linkMeta.label)}` : ""}</div>
+                  ${evoStrip}
                 </div>
               </div>
               <div style="display:flex;align-items:center;gap:6px;">
+                ${tierDoneBadge}
                 ${h.percentile_label ? `<span class="pct-mini tabular">${esc(h.percentile_label)}</span>` : ""}
                 <span class="badge tabular">${h.streak}d</span>
               </div>
@@ -1464,15 +1481,30 @@
                       const titleText = lowOn && h.bare_minimum
                         ? h.bare_minimum
                         : hasTiers ? `${h.title} · T${h.difficulty_tier}: ${h.current_tier_label}` : h.title;
+                      const hasNumericLadder = [h.dummy_target, h.tier1_target, h.tier2_target, h.tier3_target].some((v) => Number(v || 0) > 0);
+                      const ladderStr = hasNumericLadder
+                        ? `D:${Number(h.dummy_target || 0).toLocaleString()} / T1:${Number(h.tier1_target || 0).toLocaleString()} / T2:${Number(h.tier2_target || 0).toLocaleString()} / T3:${Number(h.tier3_target || 0).toLocaleString()}`
+                        : "";
                       const metaParts = [h.scheduled_time || "", recurrenceLabel(h.recurrence)];
-                      if (h.bare_minimum && !lowOn) metaParts.push(`Min: ${h.bare_minimum}`);
+                      if (ladderStr) metaParts.push(ladderStr);
+                      else if (h.bare_minimum && !lowOn) metaParts.push(`Dummy: ${h.bare_minimum}`);
                       if (LOG_CAT_META[h.log_category]) metaParts.push(`↗ ${LOG_CAT_META[h.log_category].label}`);
                       if (!h.scheduled_today) metaParts.push("Off-day");
+                      const TIER_PILL_LABELS = { 0: "Dummy ✓", 1: "Tier 1 ✓", 2: "Tier 2 🔥", 3: "Tier 3 ⚡" };
+                      const tierBadge = h.completed
+                        ? `<span class="badge ${Number(h.tier_achieved) >= 2 ? "badge-accent" : ""} tabular" style="font-size:0.68rem;">${esc(TIER_PILL_LABELS[Number(h.tier_achieved ?? 1)] || "Done ✓")}</span>`
+                        : "";
                       const lvlBadge = h.level_up_eligible
                         ? `<button class="badge levelup-pill" type="button" data-habit-levelup="${h.id}" title="7+ day streak! Step up difficulty">Level Up ↑</button>`
                         : "";
                       const pctMini = h.percentile_label
                         ? `<span class="pct-mini tabular" title="18–24 Age Bracket">${esc(h.percentile_label)}</span>`
+                        : "";
+                      const evoNoticeHtml = h.evolution_notice
+                        ? `<div style="margin-top:4px;padding:4px 8px;border-radius:6px;background:var(--accent-soft);border:1px solid rgba(75,155,126,0.35);font-size:0.71rem;color:var(--accent);display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                            <span>★ ${esc(h.evolution_notice)}</span>
+                            <button type="button" data-dismiss-evo="${h.id}" style="background:none;border:none;color:var(--text-muted);cursor:pointer;font-size:0.8rem;padding:0 3px;" title="Dismiss notice">×</button>
+                          </div>`
                         : "";
                       return `
                   <div class="habit-item ${h.completed ? "done" : ""}" data-habit-detail="${h.id}" style="${h.scheduled_today === false ? "opacity:0.55;" : ""}">
@@ -1480,7 +1512,9 @@
                     <div style="flex:1;min-width:0;">
                       <div style="font-size:0.86rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(titleText)}</div>
                       <div class="routine-meta">${esc(metaParts.filter(Boolean).join(" · "))}</div>
+                      ${evoNoticeHtml}
                     </div>
+                    ${tierBadge}
                     ${lvlBadge}
                     ${pctMini}
                     <button class="icon-btn" type="button" data-habit-edit="${h.id}" title="Edit routine" style="width:26px;height:26px;font-size:0.74rem;">✎</button>
@@ -1826,7 +1860,12 @@
     hmLogCatManual = !!habit;
     $("hm-modal-title").textContent = habit ? "Edit Repeatable Routine" : "New Repeatable Routine";
     $("hm-title").value = habit ? habit.title : "";
+    if ($("hm-metric-type")) $("hm-metric-type").value = habit ? (habit.metric_type || "manual") : "manual";
     $("hm-bare").value = habit ? (habit.bare_minimum || "") : "";
+    if ($("hm-dummy-num")) $("hm-dummy-num").value = habit && Number(habit.dummy_target) > 0 ? String(habit.dummy_target) : "";
+    if ($("hm-tier1-num")) $("hm-tier1-num").value = habit && Number(habit.tier1_target) > 0 ? String(habit.tier1_target) : "";
+    if ($("hm-tier2-num")) $("hm-tier2-num").value = habit && Number(habit.tier2_target) > 0 ? String(habit.tier2_target) : "";
+    if ($("hm-tier3-num")) $("hm-tier3-num").value = habit && Number(habit.tier3_target) > 0 ? String(habit.tier3_target) : "";
     const tiers = habit?.difficulty_tiers || [];
     if ($("hm-tier-1")) $("hm-tier-1").value = tiers[0] || "";
     if ($("hm-tier-2")) $("hm-tier-2").value = tiers[1] || "";
@@ -3924,11 +3963,46 @@
       const inferred = inferLogCategory($("hm-title").value);
       setHabitRedirectUI(inferred !== "none", inferred !== "none" ? inferred : null);
     });
+    const METRIC_LADDER_DEFAULTS = {
+      steps: [2000, 5000, 7000, 10000],
+      study_minutes: [15, 30, 60, 90],
+      protein_g: [60, 100, 130, 150],
+      screen_time: [180, 120, 90, 60],
+    };
+    $("hm-metric-type")?.addEventListener("change", () => {
+      const m = $("hm-metric-type").value;
+      const defs = METRIC_LADDER_DEFAULTS[m];
+      if (!defs) return;
+      if (!$("hm-dummy-num")?.value) $("hm-dummy-num").value = String(defs[0]);
+      if (!$("hm-tier1-num")?.value) $("hm-tier1-num").value = String(defs[1]);
+      if (!$("hm-tier2-num")?.value) $("hm-tier2-num").value = String(defs[2]);
+      if (!$("hm-tier3-num")?.value) $("hm-tier3-num").value = String(defs[3]);
+    });
+    document.addEventListener("click", (e) => {
+      const dis = e.target.closest("[data-dismiss-evo]");
+      if (!dis) return;
+      e.stopPropagation();
+      const hid = Number(dis.dataset.dismissEvo);
+      const h = (state.data?.habits || []).find((x) => Number(x.id) === hid);
+      if (h) {
+        h.evolution_notice = "";
+        patchHabitsUI(state.data);
+      }
+      api(`/api/habits/${hid}?date=${encodeURIComponent(state.date)}&lite=1`, {
+        method: "PATCH",
+        body: JSON.stringify({ evolution_notice: "" }),
+      }).catch(() => {});
+    });
     $("habit-modal-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const days = Array.from(document.querySelectorAll("#hm-days-row [data-day].active")).map((b) => b.dataset.day);
       const recurrence = days.length === 7 || days.length === 0 ? "daily" : days.join(",");
       const tiers = [$("hm-tier-1")?.value.trim(), $("hm-tier-2")?.value.trim(), $("hm-tier-3")?.value.trim()].filter(Boolean);
+      const metric_type = $("hm-metric-type")?.value || "manual";
+      const dummy_target = Number($("hm-dummy-num")?.value || 0);
+      const tier1_target = Number($("hm-tier1-num")?.value || 0);
+      const tier2_target = Number($("hm-tier2-num")?.value || 0);
+      const tier3_target = Number($("hm-tier3-num")?.value || 0);
       const payload = {
         title: $("hm-title").value.trim(),
         bare_minimum: $("hm-bare").value.trim(),
@@ -3937,6 +4011,11 @@
         recurrence,
         difficulty_tier: Number($("hm-tier-sel")?.value || 1),
         difficulty_tiers: tiers,
+        metric_type,
+        dummy_target,
+        tier1_target,
+        tier2_target,
+        tier3_target,
         log_category: hmRedirectEnabled ? ($("hm-log-cat")?.value || "gym") : "none",
         target_label: recurrence === "daily" ? "Daily" : recurrenceLabel(recurrence),
       };
